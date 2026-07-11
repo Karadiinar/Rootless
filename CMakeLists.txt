@@ -37,6 +37,7 @@ add_library(rootless_core
     src/crypto/pq_kem.cpp
     src/crypto/handshake.cpp
     src/crypto/double_ratchet.cpp
+    src/crypto/safety_number.cpp
     src/core/identity.cpp
     src/net/tcp_socket.cpp
     src/net/socks_client.cpp

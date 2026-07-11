@@ -69,15 +69,22 @@ public:
     // for who you're talking to.
     const std::string& peer_fingerprint() const noexcept { return peer_fingerprint_; }
 
+    // Human-comparable value derived from both peers' identity keys, for a
+    // one-time out-of-band comparison this session — see
+    // crypto/safety_number.hpp. Order-independent: both sides of this
+    // connection get the same string.
+    std::string safety_number() const;
+
 private:
-    Session(net::TcpSocket socket, crypto::DoubleRatchet ratchet, std::array<unsigned char, 32> peer_identity_key,
-            std::vector<unsigned char> associated_data);
+    Session(net::TcpSocket socket, crypto::DoubleRatchet ratchet, std::array<unsigned char, 32> local_identity_key,
+            std::array<unsigned char, 32> peer_identity_key, std::vector<unsigned char> associated_data);
 
     net::TcpSocket socket_;
     crypto::DoubleRatchet ratchet_;
     // Heap-allocated so Session stays movable (std::mutex is neither
     // copyable nor movable) — see the thread-safety note above.
     std::unique_ptr<std::mutex> ratchet_mutex_;
+    std::array<unsigned char, 32> local_identity_key_;
     std::array<unsigned char, 32> peer_identity_key_;
     std::string peer_fingerprint_;
     std::vector<unsigned char> associated_data_;

@@ -94,7 +94,8 @@ the `rootless_add_test(name)` helper (add new tests the same way):
 - `kdf_test` — HKDF determinism/domain-separation, chain-key ratchet step.
 - `handshake_test` — hybrid handshake produces matching root keys on both
   sides, rejects a tampered/forged message, distinct responders yield
-  distinct root keys.
+  distinct root keys, and a MITM-substituted identity key still passes the
+  handshake but yields a different safety number.
 - `double_ratchet_test` — a full simulated conversation with direction
   changes (i.e. multiple DH ratchet steps in both directions), a bit-flip
   tamper-rejection check, out-of-order delivery recovered from the
@@ -103,6 +104,8 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   of a hostile implausible message-number gap.
 - `padding_test` — round trip at bucket boundaries, same-bucket sizes pad
   identically, corrupt length prefix is rejected.
+- `safety_number_test` — order-independence regardless of argument order,
+  sensitivity to either input key changing, and digit/group format sanity.
 - `socks_client_test` — SOCKS5 handshake framing/parsing against a local
   fake proxy, then proves the returned socket is a plain data pipe.
 - `tor_controller_test` — the NULL-auth control-port flow (PROTOCOLINFO,
@@ -118,7 +121,8 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   responder on separate threads, exchanging several messages in both
   directions. This is the automated counterpart to the manual two-process
   REPL smoke test below — fast, always run, and what caught the
-  thread-lifetime bug described under `session_manager.cpp`.
+  thread-lifetime bug described under `session_manager.cpp`. Also asserts
+  both sides derive the same `safety_number()`.
 
 These `net/` tests run against fake local servers, not real Tor (not
 installed in most dev/CI environments). They — and the full REPL — were
@@ -198,13 +202,31 @@ invariant below.
      decrypt later", the attack a state-level adversary is best positioned
      to run, matching this project's threat model).
 
-  **Known gap:** the signatures prove "this ephemeral key belongs to the
-  holder of this identity key," not that the identity key belongs to the
-  person you think you're talking to. Out-of-band identity verification
-  (a "safety number" style comparison) does not exist yet — first contact
-  with a new peer is currently vulnerable to a MITM who intercepts and
-  re-signs with their own identity key. Don't treat the handshake as fully
-  secure against active attackers until this is addressed.
+  **Out-of-band identity verification (implemented).** The signatures
+  prove "this ephemeral key belongs to the holder of this identity key,"
+  not that the identity key belongs to the person you think you're
+  talking to — that gap is closed by `crypto::safety_number()`
+  (`crypto/safety_number.{hpp,cpp}`), exposed as `Session::safety_number()`
+  / `SessionManager::safety_number()` and the REPL's `/safetynumber`
+  command. It derives a 60-digit, 12-group human-comparable value from
+  both peers' identity keys (SHA-512 over the two keys sorted so the
+  result doesn't depend on which side is "local", split into 12 groups of
+  5 decimal digits) that the two humans read/compare over an independent
+  channel (voice call, in person, ...). Unlike Signal, this is a
+  **one-time, per-session** comparison with no persisted "verified" state:
+  `Identity` (see `core/identity.hpp`) generates a fresh keypair every
+  process run with zero persistence, so there is no stable "same peer"
+  concept across restarts to pin a verification decision to — a session
+  is nudged to do this comparison every time it connects
+  (`SessionManager` emits a status reminder alongside "connected to ..."
+  / "incoming connection from ..."), not gated on it.
+
+- **`safety_number.{hpp,cpp}`** — `safety_number()`, the out-of-band
+  identity verification value referenced above: SHA-512 over the two
+  identity keys (sorted so the result doesn't depend on which side is
+  "local"), rendered as 12 groups of 5 decimal digits (60 digits total,
+  matching Signal's established safety-number convention). Not a secret —
+  meant to be displayed and read aloud.
 
 - **`double_ratchet.{hpp,cpp}`** — `DoubleRatchet`, the Signal-style Double
   Ratchet: a DH ratchet (new X25519 keypair every time the conversation
@@ -402,9 +424,6 @@ instead of reimplementing session handling.
   switching between conversations) is a natural follow-on once the
   single-peer path has seen more real use, not a redesign of `Session`
   itself.
-
-- **Out-of-band identity verification** ("safety numbers") — see the gap
-  noted under `handshake.{hpp,cpp}` above.
 
 When implementing any of the above, keep the module boundaries as sketched
 here (`crypto/` = pure cryptographic primitives with no networking or I/O;

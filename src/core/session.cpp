@@ -4,6 +4,7 @@
 #include "crypto/handshake.hpp"
 #include "crypto/padding.hpp"
 #include "crypto/pq_kem.hpp"
+#include "crypto/safety_number.hpp"
 #include "net/frame.hpp"
 
 #include <sodium.h>
@@ -102,11 +103,11 @@ std::string hex_encode(const std::array<unsigned char, 32>& bytes) {
 
 } // namespace
 
-Session::Session(net::TcpSocket socket, crypto::DoubleRatchet ratchet, std::array<unsigned char, 32> peer_identity_key,
-                 std::vector<unsigned char> associated_data)
+Session::Session(net::TcpSocket socket, crypto::DoubleRatchet ratchet, std::array<unsigned char, 32> local_identity_key,
+                 std::array<unsigned char, 32> peer_identity_key, std::vector<unsigned char> associated_data)
     : socket_(std::move(socket)), ratchet_(std::move(ratchet)), ratchet_mutex_(std::make_unique<std::mutex>()),
-      peer_identity_key_(peer_identity_key), peer_fingerprint_(hex_encode(peer_identity_key)),
-      associated_data_(std::move(associated_data)) {}
+      local_identity_key_(local_identity_key), peer_identity_key_(peer_identity_key),
+      peer_fingerprint_(hex_encode(peer_identity_key)), associated_data_(std::move(associated_data)) {}
 
 Session Session::from_initiator_handshake(net::TcpSocket socket, const Identity& identity) {
     auto responder_bytes = net::recv_frame(socket);
@@ -122,7 +123,8 @@ Session Session::from_initiator_handshake(net::TcpSocket socket, const Identity&
                                                                   responder_hello.ephemeral_public_key);
     auto ad = build_associated_data(identity.public_key(), responder_hello.identity_public_key);
 
-    return Session(std::move(socket), std::move(ratchet), responder_hello.identity_public_key, std::move(ad));
+    return Session(std::move(socket), std::move(ratchet), identity.public_key(), responder_hello.identity_public_key,
+                  std::move(ad));
 }
 
 Session Session::from_responder_handshake(net::TcpSocket socket, const Identity& identity) {
@@ -141,7 +143,8 @@ Session Session::from_responder_handshake(net::TcpSocket socket, const Identity&
     auto ratchet = crypto::DoubleRatchet::initialize_as_responder(std::move(root_key), std::move(own_ephemeral));
     auto ad = build_associated_data(identity.public_key(), initiator_hello.identity_public_key);
 
-    return Session(std::move(socket), std::move(ratchet), initiator_hello.identity_public_key, std::move(ad));
+    return Session(std::move(socket), std::move(ratchet), identity.public_key(), initiator_hello.identity_public_key,
+                  std::move(ad));
 }
 
 void Session::send_text(const std::string& text) {
@@ -173,5 +176,7 @@ std::string Session::receive_text() {
 }
 
 void Session::close() { socket_.close(); }
+
+std::string Session::safety_number() const { return crypto::safety_number(local_identity_key_, peer_identity_key_); }
 
 } // namespace rootless::core

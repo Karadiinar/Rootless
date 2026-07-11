@@ -37,13 +37,14 @@ namespace rootless::crypto {
 //      transcript of every public value exchanged so the derived key is
 //      bound to this exact handshake instance.
 //
-// SECURITY NOTE: the signatures prove "this ephemeral key belongs to the
-// holder of this identity key" — they do NOT prove the identity key itself
-// belongs to the person you think you're talking to. That requires
-// out-of-band verification (comparing a "safety number" derived from both
-// identity keys through a side channel), which does not exist yet. Until
-// it does, first contact with a new peer is vulnerable to a MITM who
-// intercepts and re-signs with their own identity key.
+// The identity key itself is verified out-of-band, not by this protocol:
+// Session::safety_number() (crypto/safety_number.hpp) derives a
+// human-comparable value from both peers' identity keys, for the two
+// humans to read/compare over a channel they already trust (voice call,
+// in person, ...) — once, live, during this session. It's a real-time
+// comparison, not a persisted "verified" flag: Identity has no
+// cross-session existence in this RAM-only codebase (see identity.hpp),
+// so there's nothing stable to pin trust to across restarts anyway.
 struct ResponderHello {
     std::array<unsigned char, 32> identity_public_key{};  // Ed25519
     std::array<unsigned char, 32> ephemeral_public_key{}; // X25519

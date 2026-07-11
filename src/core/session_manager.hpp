@@ -62,6 +62,7 @@ public:
     std::string peer_fingerprint() const; // "" if no active session
 
     void send_text(const std::string& text); // throws if no active session
+    std::string safety_number() const;       // throws if no active session
 
     // Invoked from whichever thread the event happens on (the accept
     // thread, the reader thread, or the calling thread itself for

@@ -45,6 +45,9 @@ int main() {
     // Each side must know the other's real identity, not its own.
     assert(responder_session.peer_fingerprint() == initiator_identity.fingerprint());
     assert(initiator_session.peer_fingerprint() == responder_identity.fingerprint());
+    // Both sides must derive the same safety number, regardless of who
+    // handshook as initiator vs responder.
+    assert(responder_session.safety_number() == initiator_session.safety_number());
 
     initiator_session.send_text("hello responder");
     assert(responder_session.receive_text() == "hello responder");

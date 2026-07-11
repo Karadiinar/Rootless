@@ -73,6 +73,8 @@ void SessionManager::connect_via_tor(const std::string& onion_address, std::uint
     net::TcpSocket socket = net::connect_via_socks5(socks_host, socks_port, onion_address, virtual_port);
     Session session = Session::from_initiator_handshake(std::move(socket), identity_);
     notify_status("connected to " + session.peer_fingerprint());
+    notify_status("before trusting this conversation, compare safety numbers with your peer over a channel you already "
+                  "trust (e.g. a voice call) — run /safetynumber");
     adopt_session(std::move(session));
 }
 
@@ -87,6 +89,8 @@ void SessionManager::connect_locally(const std::string& host, std::uint16_t port
     net::TcpSocket socket = net::TcpSocket::connect(host, port);
     Session session = Session::from_initiator_handshake(std::move(socket), identity_);
     notify_status("connected to " + session.peer_fingerprint());
+    notify_status("before trusting this conversation, compare safety numbers with your peer over a channel you already "
+                  "trust (e.g. a voice call) — run /safetynumber");
     adopt_session(std::move(session));
 }
 
@@ -116,6 +120,14 @@ void SessionManager::send_text(const std::string& text) {
         throw std::runtime_error("no active session");
     }
     active_session_->send_text(text);
+}
+
+std::string SessionManager::safety_number() const {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    if (!active_session_.has_value()) {
+        throw std::runtime_error("no active session");
+    }
+    return active_session_->safety_number();
 }
 
 void SessionManager::set_message_callback(std::function<void(const std::string&)> callback) {
@@ -162,6 +174,8 @@ void SessionManager::run_accept_loop() {
         try {
             Session session = Session::from_responder_handshake(std::move(conn), identity_);
             notify_status("incoming connection from " + session.peer_fingerprint());
+            notify_status("before trusting this conversation, compare safety numbers with your peer over a channel you "
+                          "already trust (e.g. a voice call) — run /safetynumber");
             adopt_session(std::move(session));
         } catch (const std::exception& e) {
             notify_status(std::string("incoming handshake failed: ") + e.what());

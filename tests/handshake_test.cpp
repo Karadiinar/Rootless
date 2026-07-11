@@ -2,6 +2,7 @@
 #include "crypto/dh_keypair.hpp"
 #include "crypto/handshake.hpp"
 #include "crypto/pq_kem.hpp"
+#include "crypto/safety_number.hpp"
 
 #include <sodium.h>
 
@@ -56,6 +57,31 @@ int main() {
     auto other_result =
         crypto::complete_handshake_as_initiator(initiator_identity, other_initiator_ephemeral, other_responder_hello);
     assert(std::memcmp(initiator_result.root_key.data(), other_result.root_key.data(), 32) != 0);
+
+    // Demonstrates the actual value of the safety number: a MITM who
+    // substitutes their own identity key, but re-signs the exact same
+    // ephemeral/PQ material as the legitimate responder, still produces a
+    // ResponderHello the handshake accepts without complaint — signatures
+    // only prove self-consistency ("this ephemeral key belongs to this
+    // identity key"), never who the identity key belongs to. Only the
+    // safety number, derived from the identity keys themselves, differs.
+    core::Identity mitm_identity;
+    auto shared_ephemeral = crypto::DHKeyPair::generate();
+    auto shared_pq = crypto::PqKeyPair::generate();
+    auto legit_hello = crypto::make_responder_hello(responder_identity, shared_ephemeral, shared_pq);
+    auto mitm_hello = crypto::make_responder_hello(mitm_identity, shared_ephemeral, shared_pq);
+
+    auto legit_initiator_ephemeral = crypto::DHKeyPair::generate();
+    crypto::complete_handshake_as_initiator(initiator_identity, legit_initiator_ephemeral, legit_hello);
+
+    auto mitm_initiator_ephemeral = crypto::DHKeyPair::generate();
+    crypto::complete_handshake_as_initiator(initiator_identity, mitm_initiator_ephemeral, mitm_hello);
+    // Both handshakes above succeeded (no exception) — proving the
+    // handshake alone cannot distinguish the real responder from the MITM.
+
+    auto legit_safety_number = crypto::safety_number(initiator_identity.public_key(), legit_hello.identity_public_key);
+    auto mitm_safety_number = crypto::safety_number(initiator_identity.public_key(), mitm_hello.identity_public_key);
+    assert(legit_safety_number != mitm_safety_number);
 
     std::printf("all tests passed\n");
     return 0;

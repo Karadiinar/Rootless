@@ -26,6 +26,7 @@ void print_help() {
                "  /connect <onion-address>   connect to a peer's onion service through Tor's SOCKS proxy\n"
                "  /connect-local <host> <port>  connect over plain loopback TCP instead (no Tor)\n"
                "  /disconnect                close the active connection\n"
+               "  /safetynumber              show the safety number for the active session (compare it with your peer)\n"
                "  /help                      show this message\n"
                "  /quit                      exit\n"
                "  <anything else>           sent as a message to the active connection");
@@ -97,6 +98,8 @@ int main() {
                     }
                 } else if (command == "/disconnect") {
                     manager.disconnect();
+                } else if (command == "/safetynumber") {
+                    print_line("* safety number: " + manager.safety_number());
                 } else {
                     print_line("* unknown command: " + command + " (try /help)");
                 }
