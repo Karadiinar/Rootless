@@ -1,0 +1,557 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project status
+
+Rootless has a working first version: two instances can genuinely chat,
+end to end, over the full crypto + networking + session stack. The crypto
+layer, `src/net/` transport primitives, and `src/core/session.*` /
+`session_manager.*` (tying a connection to a handshake + `DoubleRatchet`)
+are all implemented and tested — including against a real running Tor
+instance, not just mocks or local-only runs. `src/main.cpp` is a working
+IRC-style REPL, not just a smoke test. Everything under "Planned
+architecture" is still design intent, not code — do not assume it exists
+until you've checked. When implementing a planned piece, update this file
+to move it from "planned" to "implemented."
+
+## What this is
+
+A decentralized, anonymous, fully encrypted chat client, built to resist mass
+surveillance (the motivating threat is EU-style "Chat Control" mandatory
+scanning proposals). The intended first frontend is an **IRC-style terminal
+client** (`/connect <onion-address>`, `/nick`, `/msg`, plain text output) —
+`rootless_core` is a separate static library from the executable specifically
+so a GUI can link against the same core later without touching the crypto or
+networking code. Core commitments that every design decision must preserve:
+
+- **No central server** — peers connect directly to each other.
+- **No metadata trail** — network-level anonymity via Tor onion services;
+  a peer's identity must never be linkable to an IP address.
+- **No key escrow** — identities and session keys are generated on-device
+  and never leave it. Nobody, including the developer, can decrypt a
+  conversation after the fact.
+- **RAM-only** — no message, key, or identity is ever written to disk.
+- **Cross-platform** — Windows, macOS, and Linux from one C++ codebase.
+- **Deliberately over-engineered crypto** — latency is a non-issue for text
+  and tiny images, so the crypto layer is intentionally maximalist (hybrid
+  post-quantum handshake, cascade ciphers, traffic-analysis padding) rather
+  than minimal. Don't "simplify" this layer for performance; that tradeoff
+  has already been made on purpose.
+
+Treat these as hard constraints, not preferences: e.g. don't add a "cache
+messages to disk for reliability" feature, don't add telemetry, don't add a
+server-mediated fallback path. If a feature request would conflict with one
+of these, flag the conflict instead of quietly implementing it.
+
+## Commands
+
+Configure + build (vcpkg path — works identically on Windows/macOS/Linux;
+required for liboqs regardless of platform, see Dependency policy below):
+
+```sh
+cmake --preset default -DCMAKE_TOOLCHAIN_FILE=<path-to-vcpkg>/scripts/buildsystems/vcpkg.cmake
+cmake --build build
+```
+
+Configure + build (system libsodium via pkg-config, liboqs still via vcpkg —
+macOS/Linux only):
+
+```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+```
+
+Run all tests:
+
+```sh
+ctest --test-dir build --output-on-failure
+```
+
+Run a single test binary directly (faster iteration than going through ctest):
+
+```sh
+./build/tests/double_ratchet_test
+```
+
+Run the REPL itself (see `src/main.cpp` — `/help` lists commands):
+
+```sh
+./build/rootless
+```
+
+The quickest way to see two instances actually chat, with no Tor needed:
+run two copies, `/listen-local <port>` in one, `/connect-local 127.0.0.1
+<port>` in the other. `/listen`/`/connect` do the same thing over a real
+onion service instead (needs a running Tor with its control port
+reachable at 127.0.0.1:9051 and SOCKS at 127.0.0.1:9050 — the defaults
+both `TorController` and this REPL assume).
+
+Test targets, one file per concern, registered in `tests/CMakeLists.txt` via
+the `rootless_add_test(name)` helper (add new tests the same way):
+
+- `secure_buffer_test` — `SecureBuffer` and `Identity`.
+- `kdf_test` — HKDF determinism/domain-separation, chain-key ratchet step.
+- `handshake_test` — hybrid handshake produces matching root keys on both
+  sides, rejects a tampered/forged message, distinct responders yield
+  distinct root keys.
+- `double_ratchet_test` — a full simulated conversation with direction
+  changes (i.e. multiple DH ratchet steps in both directions), a bit-flip
+  tamper-rejection check, out-of-order delivery recovered from the
+  skipped-message-key cache (both mid-chain and across a DH ratchet
+  boundary via `previous_chain_length`), replay rejection, and rejection
+  of a hostile implausible message-number gap.
+- `padding_test` — round trip at bucket boundaries, same-bucket sizes pad
+  identically, corrupt length prefix is rejected.
+- `socks_client_test` — SOCKS5 handshake framing/parsing against a local
+  fake proxy, then proves the returned socket is a plain data pipe.
+- `tor_controller_test` — the NULL-auth control-port flow (PROTOCOLINFO,
+  AUTHENTICATE, ADD_ONION, DEL_ONION) against a local fake control port.
+- `tor_controller_cookie_auth_test` — the cookie-auth path specifically,
+  checking the exact hex the client sends matches a real temp cookie file's
+  contents. This path had a real bug (see `TorController` below) that a
+  NULL-auth-only mock couldn't have caught — don't collapse this back into
+  `tor_controller_test`.
+- `session_test` — the full stack (wire framing + hybrid handshake +
+  Double Ratchet) end to end over a real loopback `TcpSocket`, no Tor
+  needed: two `Session`s, one handshaking as initiator and one as
+  responder on separate threads, exchanging several messages in both
+  directions. This is the automated counterpart to the manual two-process
+  REPL smoke test below — fast, always run, and what caught the
+  thread-lifetime bug described under `session_manager.cpp`.
+
+These `net/` tests run against fake local servers, not real Tor (not
+installed in most dev/CI environments). They — and the full REPL — were
+additionally verified by hand against a real Tor instance (installed via
+`conda install -c conda-forge tor` into a throwaway env, full bootstrap):
+`authenticate()`/`add_onion()`/`del_onion()` over real cookie auth,
+`connect_via_socks5()` proxying a real HTTP request, and finally two full
+`rootless` processes actually chatting through real onion services end to
+end (`/listen` on one, `/connect <onion-address>` on the other) — correct
+peer identities on both sides, messages delivered both directions, clean
+shutdown. That exercise is what caught both bugs described below (the
+`TorController` auth-ordering one and the `SessionManager` thread-lifetime
+one); neither is part of the automated suite, so re-verify against real
+Tor by hand after any protocol-level change to `tor_controller.cpp`,
+`socks_client.cpp`, or the session-establishment path, rather than trusting
+the mocks/local-only tests alone. (One data point on timing: a fresh onion
+service's descriptor sometimes needs more than one connection attempt to
+become reachable — Tor surfaces this as a SOCKS5 error, not a hang; that's
+normal circuit-building variance, not a bug to chase.)
+
+## Architecture
+
+### Implemented — `src/crypto/`
+
+Pure cryptographic primitives, no networking or I/O. All secret material
+(keys, plaintext, ratchet state) is `SecureBuffer`-backed — see the
+invariant below.
+
+- **`secure_buffer.{hpp,cpp}`** — `SecureBuffer`, an RAII wrapper around
+  libsodium's guarded heap (`sodium_malloc`/`sodium_free`). Pages are locked
+  in physical memory (mlock/VirtualLock, handled internally by libsodium)
+  and wiped with `sodium_memzero` on destruction.
+
+  **This type is the load-bearing piece of the "RAM-only" guarantee.** Any
+  key, plaintext, or ratchet state must be stored in a `SecureBuffer`, never
+  in a plain `std::string`/`std::vector`, which can be copied, moved, or
+  paged to swap without being wiped. (Non-secret data — ciphertexts,
+  transcripts of public keys, wire headers — is fine as a plain
+  `std::vector`; only actual secrets need this treatment.)
+
+- **`dh_keypair.{hpp,cpp}`** — `DHKeyPair`, an X25519 keypair for
+  Diffie-Hellman agreement (distinct from `Identity`'s Ed25519 signing key),
+  plus a raw `diffie_hellman()` scalar multiplication. Used in both the
+  handshake and every Double Ratchet DH-ratchet step. Raw DH output is never
+  used as a key directly — always through `hkdf_sha256()`.
+
+- **`kdf.{hpp,cpp}`** — `hkdf_sha256()` (HKDF-SHA256/RFC 5869, wraps
+  libsodium's `crypto_kdf_hkdf_sha256_*`) and `kdf_chain_step()` (one step of
+  the Double Ratchet's symmetric-key ratchet: HMAC-SHA256 with the standard
+  Signal constants `0x01`/`0x02` to derive a message key and the next chain
+  key from the current one).
+
+- **`pq_kem.{hpp,cpp}`** — `PqKeyPair` / `pq_encapsulate()`, wrapping
+  ML-KEM-1024 (FIPS 203) via liboqs (`OQS_KEM_alg_ml_kem_1024`). One half of
+  the hybrid handshake; never used alone.
+
+- **`handshake.{hpp,cpp}`** — the hybrid classical+post-quantum handshake
+  that seeds a `DoubleRatchet`. Replaces Signal's X3DH: X3DH's extra
+  machinery (signed prekeys + one-time prekeys on a server) exists to start
+  a session while the recipient is offline, but Rootless has no server and
+  both peers are online for the handshake, so a live two-message exchange
+  suffices. Whoever opened the connection is the **initiator**; the other
+  side is the **responder** (same split used by
+  `DoubleRatchet::initialize_as_*`):
+  1. Responder → Initiator: `ResponderHello` (Ed25519-signed X25519
+     ephemeral public key + ML-KEM-1024 public key).
+  2. Initiator → Responder: `InitiatorHello` (Ed25519-signed X25519
+     ephemeral public key + ML-KEM-1024 ciphertext, encapsulated against
+     the responder's key).
+  3. Both sides derive the same 32-byte root key via
+     `hkdf_sha256(salt = transcript of every public value exchanged,
+     ikm = X25519_DH_output || ML-KEM_shared_secret)`. Mixing in the
+     transcript as salt binds the derived key to this exact handshake
+     instance; combining both primitives via HKDF means confidentiality
+     holds as long as *either* one is unbroken — including against a
+     future quantum computer breaking X25519 retroactively ("harvest now,
+     decrypt later", the attack a state-level adversary is best positioned
+     to run, matching this project's threat model).
+
+  **Known gap:** the signatures prove "this ephemeral key belongs to the
+  holder of this identity key," not that the identity key belongs to the
+  person you think you're talking to. Out-of-band identity verification
+  (a "safety number" style comparison) does not exist yet — first contact
+  with a new peer is currently vulnerable to a MITM who intercepts and
+  re-signs with their own identity key. Don't treat the handshake as fully
+  secure against active attackers until this is addressed.
+
+- **`double_ratchet.{hpp,cpp}`** — `DoubleRatchet`, the Signal-style Double
+  Ratchet: a DH ratchet (new X25519 keypair every time the conversation
+  changes direction) composed with a symmetric-key ratchet (fresh message
+  key every message), giving forward secrecy and post-compromise security.
+  Each message is encrypted with a **cascade** of two independently-keyed
+  ciphers — XChaCha20-Poly1305 (outer, binds the header as associated data)
+  wrapping XSalsa20-Poly1305/`crypto_secretbox` (inner) — both keys
+  HKDF-derived from the per-message key with distinct domain-separation
+  strings, both with fresh random 24-byte nonces. Breaking either cipher
+  alone reveals nothing.
+
+  Deliberately **not** using AES-256-GCM here: libsodium's AES-GCM requires
+  AES-NI/ARM crypto extensions, and since both peers must be able to
+  decrypt each other's messages, picking a cipher based on the *sender's*
+  local hardware would silently break the conversation for a peer on
+  older/low-power hardware. Both ciphers used here are pure software and
+  behave identically on every CPU — don't swap in hardware-gated AES
+  without also solving that interop problem.
+
+  **Skipped-message-key recovery (implemented):** out-of-order or dropped
+  messages are recovered via a bounded skipped-message-key cache
+  (`TrySkippedMessageKeys`/`SkipMessageKeys` in the Signal spec):
+  `decrypt()` derives and caches the keys it skips over whenever a message
+  arrives ahead of the current chain position — either within the current
+  chain, or across a DH ratchet step via the header's
+  `previous_chain_length` (previously written to the wire but never read
+  on receive; now load-bearing). A cached key is consumed exactly once.
+  Both how many keys a single skip will derive (`kMaxSkipPerRatchetEvent`,
+  1000) and how many stay cached across all chains at once
+  (`kMaxCachedSkippedKeys`, 2000, FIFO-evicted) are capped — same spirit as
+  `frame.cpp`'s 16 MiB hostile-length cap — so a peer claiming an
+  implausible message-number gap can't force unbounded CPU or mlocked
+  memory use; a legitimate gap larger than the cache can hold is simply
+  unrecoverable, the same tradeoff every Double Ratchet implementation
+  makes.
+
+- **`padding.{hpp,cpp}`** — `pad()`/`unpad()`, padding plaintext to a fixed
+  bucket (256B/1KB/4KB/16KB/64KB, then multiples of 64KB beyond that)
+  before it reaches `DoubleRatchet::encrypt()`. Blinds ciphertext-length
+  traffic analysis — a real capability of a mass-surveillance adversary
+  even without breaking any encryption — but only if applied to *every*
+  message uniformly (text and images alike); don't special-case it away
+  for "small" messages.
+
+### Implemented — `src/net/`
+
+Transport primitives, no knowledge of message plaintext or ratchet state.
+
+- **`tcp_socket.{hpp,cpp}`** — `TcpSocket`, a minimal blocking cross-platform
+  TCP socket (connect/listen/accept/send_all/recv_all/recv_line). The OS
+  handle is stored as an opaque `std::intptr_t` specifically so this header
+  never pulls `<winsock2.h>`/`<sys/socket.h>` into the rest of the codebase.
+  Deliberately synchronous — this project only ever talks to a handful of
+  endpoints at once, so blocking calls on dedicated threads are simpler than
+  an event loop, at least until the session manager needs to multiplex many
+  peers concurrently (revisit this choice if/when it does).
+
+  **Real bug, now fixed — read this before "just close the socket to
+  unblock another thread":** `close()` used to call only the OS `close()`.
+  On Linux, closing an fd from one thread does **not** reliably unblock
+  another thread currently parked in `recv()`/`accept()` on that same fd —
+  the underlying open file description stays alive until every blocked
+  syscall using it returns, so a concurrent plain `close()` can leave the
+  other thread hanging forever (this is exactly what caused
+  `SessionManager`'s destructor to hang — see below). The fix: `close()`
+  calls `shutdown(fd, SHUT_RDWR)` *before* closing, which does reliably
+  force a blocked `recv()` to return immediately. Its result is ignored
+  (harmlessly fails on a socket that was never connected, e.g. a listening
+  socket). If you ever need to interrupt a blocked call on a `TcpSocket`
+  from another thread, this is why `close()` — not some other mechanism —
+  is the right tool, and why it must keep doing `shutdown()` first.
+
+- **`frame.{hpp,cpp}`** — `WireWriter`/`WireReader` (u32/fixed-array/
+  length-prefixed byte helpers) and `send_frame()`/`recv_frame()` (a
+  4-byte big-endian length prefix, then that many bytes). `TcpSocket` only
+  gives a raw byte stream with no message boundaries; this is the framing
+  every message this project sends over the wire uses, handshake messages
+  and ratchet-encrypted messages alike. `recv_frame()`/`read_length_prefixed()`
+  cap accepted lengths at 16 MiB — a sanity bound against a hostile peer
+  claiming an enormous length and forcing a huge allocation before
+  anything is validated, not a real limit this project's own traffic
+  (text, tiny images) ever approaches.
+
+- **`socks_client.{hpp,cpp}`** — `connect_via_socks5()`, an outbound
+  connection through a local SOCKS5 proxy (Tor's, at 127.0.0.1:9050 by
+  default) using domain-name addressing (ATYP=0x03) so Tor resolves
+  `.onion` addresses itself. Verified against both a local fake SOCKS5
+  server (`socks_client_test`) and a real Tor SOCKS proxy tunneling an
+  actual HTTP request.
+
+- **`tor_controller.{hpp,cpp}`** — `TorController`, a client for Tor's
+  control-port protocol, used to stand up this peer's own ephemeral onion
+  service (`ADD_ONION NEW:ED25519-V3 Flags=DiscardPK`, so Tor never even
+  hands us the private key).
+
+  **Real bug, now fixed — read this before touching `authenticate()`:**
+  the first version tried a blind `AUTHENTICATE` (hoping for a NULL-auth
+  control port) and only fell back to `PROTOCOLINFO` on failure. That
+  passed against a mock that tolerates anything, but broke against real
+  Tor: Tor closes the control connection after any *failed* AUTHENTICATE
+  attempt (brute-force mitigation), so the fallback never got a chance to
+  run. The fix is to always send `PROTOCOLINFO` first and choose the
+  method Tor actually reports, never guess-then-fallback. This is *why*
+  `tor_controller_cookie_auth_test` exists as a separate test from
+  `tor_controller_test`: a mock that only ever exercises NULL auth cannot
+  catch this class of bug, since guess-then-fallback and ask-first look
+  identical when the guess happens to be right.
+
+  **Known gap:** only NULL and basic (non-SAFECOOKIE) cookie authentication
+  are supported; password auth and the SAFECOOKIE HMAC challenge-response
+  (which additionally proves *we're* talking to our own Tor process, not
+  something that stole the cookie file) are not implemented. Reading Tor's
+  own control-auth cookie file here is expected and doesn't conflict with
+  this project's "nothing persists" rule — that rule is about Rootless's
+  own keys and messages, not Tor's local IPC authentication.
+
+### Implemented — `src/core/`
+
+- **`identity.{hpp,cpp}`** — `Identity`, an ephemeral Ed25519 keypair
+  generated fresh via `crypto_sign_keypair`, secret key `SecureBuffer`-held.
+  No persistence, no recovery path by design. Also exposes `sign()`, used by
+  the handshake to prove ownership of ephemeral keys without ever exposing
+  the secret key outside this class.
+
+- **`session.{hpp,cpp}`** — `Session`, one encrypted connection to one
+  peer: the wire-framing and handshake-over-the-wire glue that `crypto/`
+  (no I/O) and `net/` (no knowledge of plaintext/ratchet state)
+  deliberately don't know about. `from_initiator_handshake()` /
+  `from_responder_handshake()` run the hybrid handshake over an
+  already-connected/accepted `TcpSocket` and return a `Session` seeded with
+  the resulting `DoubleRatchet`; `send_text()`/`receive_text()` pad+encrypt/
+  decrypt+unpad. A `Session` doesn't know or care how its socket was
+  obtained (real onion-forwarded accept, `connect_via_socks5()`, or a plain
+  loopback connect for local testing) — that decision lives entirely in
+  `SessionManager`, which is what lets `session_test` exercise the whole
+  handshake+ratchet+framing stack with no Tor involved.
+
+  **Thread-safety note, load-bearing:** `send_text()` (called from the
+  REPL thread) and `receive_text()` (called from a dedicated reader thread
+  in `SessionManager`) can run concurrently on the same `Session`, and both
+  mutate the shared `DoubleRatchet`'s chain state (`encrypt()`/`decrypt()`
+  are not const). A mutex guards each ratchet call specifically — never the
+  surrounding socket I/O, which blocks and would otherwise starve the other
+  side. The mutex is heap-allocated (`std::unique_ptr<std::mutex>`) purely
+  so `Session` stays movable, since `std::mutex` itself is neither copyable
+  nor movable.
+
+- **`session_manager.{hpp,cpp}`** — `SessionManager`, owning one `Identity`
+  and at most one active `Session` at a time (this first working version
+  deliberately supports a single peer connection — see "What this is" — not
+  a limitation of `Session`/`crypto`/`net`). Two listen entry points
+  (`start_listening_via_tor()` / `start_listening_locally()`) and two
+  connect entry points (`connect_via_tor()` / `connect_locally()`) differ
+  only in how the `TcpSocket` is obtained; everything after that is
+  identical. Runs an accept-loop thread and a reader-loop thread.
+
+  **Real bug, now fixed — read this before changing any thread lifetime
+  here:** the first version spawned the accept-loop and reader-loop threads
+  and immediately `.detach()`ed them (fire-and-forget). A manual two-process
+  REPL test crashed on `/quit` with `std::system_error: Invalid argument` —
+  the detached reader thread outlived the `SessionManager` object and
+  attempted to lock its already-destroyed `session_mutex_`. **A detached
+  thread that touches `this` is only safe if you can prove it always exits
+  before the object does; here it clearly didn't.** The fix: both threads
+  are now tracked members (`accept_thread_`, `reader_thread_`), and
+  `~SessionManager()` actively stops them *before* any member gets
+  destroyed — `disconnect()` + `listener_->close()` to force the blocked
+  `recv()`/`accept()` calls to return (relying on `TcpSocket::close()`'s
+  `shutdown()`-first fix, see above), then `join()` both. Don't go back to
+  detaching these threads; do prove any future background thread here is
+  joined before destruction, not just eventually finished.
+
+  **Known simplifications, not yet fixed:** only one listener per process
+  (calling `start_listening_via_tor()`/`start_listening_locally()` twice
+  throws rather than hot-swapping); a fast `/disconnect` immediately
+  followed by `/connect` can occasionally get spuriously dropped as
+  "already in one" if the old reader thread hasn't finished tearing down
+  yet (retry works); no nickname/presence protocol, so `peer_fingerprint()`
+  (hex Ed25519 identity key) is the only label for who you're talking to.
+
+### `src/main.cpp`
+
+A working IRC-style terminal REPL: `/listen`, `/listen-local <port>`,
+`/connect <onion-address>`, `/connect-local <host> <port>`, `/disconnect`,
+`/help`, `/quit`, and plain text lines sent to the active session. Thin by
+design — all state lives in `SessionManager`, so a future GUI frontend can
+link `rootless_core` and drive the same `SessionManager` API directly
+instead of reimplementing session handling.
+
+### Planned architecture (not yet implemented)
+
+- **Multi-peer support.** `SessionManager` deliberately holds at most one
+  active `Session`; extending this to a registry keyed by peer (IRC-style
+  switching between conversations) is a natural follow-on once the
+  single-peer path has seen more real use, not a redesign of `Session`
+  itself.
+
+- **Out-of-band identity verification** ("safety numbers") — see the gap
+  noted under `handshake.{hpp,cpp}` above.
+
+When implementing any of the above, keep the module boundaries as sketched
+here (`crypto/` = pure cryptographic primitives with no networking or I/O;
+`net/` = transport, no knowledge of message plaintext or ratchet state;
+`core/` = glue) so the crypto layer stays independently testable and
+auditable in isolation from the networking layer.
+
+## Future: self-distribution and trust bootstrapping (concept, not implemented)
+
+An idea worth preserving for whenever a release/distribution mechanism gets
+built: since every peer already runs an onion service for chat, that same
+service could serve Rootless's own source/binary to new users — "download
+Rootless" becomes "ask any known Rootless onion address for a copy of
+itself," with no central server and no dependency on BitTorrent or anything
+else external. Peers-as-distribution is a fine idea. The part that's easy to
+get wrong is verification, so write this down before it's forgotten:
+
+**Peer consensus ("ask N peers, see how many agree") is not a security
+mechanism — it has no Sybil resistance.** Being a peer costs nothing to
+fake, so an attacker who controls the network path (the exact adversary
+this project is designed against) can either spin up fake peers or MITM the
+query and answer all N themselves. Majority vote among costless-to-spawn,
+untrusted respondents converges to whatever the attacker wants once they
+control more than half of what's reachable — trivially cheap in a young
+network with few real peers. Don't reach for "ask around and see who
+agrees" as the primary verification mechanism for anything security-relevant
+(binaries, updates, or otherwise) — it can be a secondary consistency check
+on top of real verification, never the verification itself.
+
+**The correct split is two separate questions answered two separate ways:**
+
+1. *"Is this identical to what the signer signed?"* — pure math, and peers
+   are perfectly fine for this. A reproducible build (same compiler
+   version/flags, no embedded timestamps/paths — genuinely hard, see how
+   long Tor Browser/Debian took) means the hash is meaningful regardless of
+   which peer served the bits. A hostile peer altering the source can't
+   also forge a valid signature over the new hash without the private key,
+   so serving source/binaries peer-to-peer is fine — peers are bandwidth,
+   not trust.
+
+2. *"Is the signing key itself legitimate?"* — this is the part that
+   genuinely cannot be solved by asking the peer-to-peer network, since
+   that network is exactly what isn't trusted yet. It has to be anchored
+   outside the system being bootstrapped into, via some combination of:
+   - **Trust-on-first-use (TOFU)**, same as SSH host keys — the first
+     install accepts the key via whatever channel it arrives through (a
+     friend, a project website over TLS); every later update is verified
+     against that pinned key, so an attacker's only shot is that one
+     bootstrap moment.
+   - **Cross-publication in independent, hard-to-simultaneously-compromise
+     channels** — the same key fingerprint published on GitHub, on the
+     project's own onion service, a keyserver, somewhere physical. An
+     attacker who controls someone's peer-to-peer traffic almost certainly
+     can't also compromise all of those simultaneously.
+   - **Key rotation via chain of trust** — key v1 signs "v2 replaces v1,"
+     so rotation inherits trust from whatever was already anchored rather
+     than needing a fresh out-of-band bootstrap every time.
+
+**Prior art to steal from rather than reinvent:** [TUF (The Update
+Framework)](https://theupdateframework.io/) — designed exactly for
+"securely distribute updates with no single trusted central authority,"
+threshold signing, key-compromise recovery. Also Gentoo's GLEP 74 /
+`gemato` / Portage `Manifest` model: mirrors are disposable and untrusted
+by design (pull from any of forty, doesn't matter), because trust lives in
+signed manifest hashes, not in which mirror answered or how many agreed —
+the exact shape of the problem here, just for ebuilds instead of Rootless
+release binaries.
+
+This needs its own threat-model subsection once a release mechanism is
+actually built — not "is the chat encrypted" but "how does a stranger get a
+verifiably-untampered first copy of this thing with zero central
+authority." Don't implement peer-vote-based verification for anything
+security-relevant; if this comes up, it means signing/reproducible-builds
+work is overdue, not that the vote count needs tuning.
+
+## Future: Android port, GrapheneOS-first (concept, not implemented)
+
+`rootless_core` being a separate library from any frontend already pays off
+here: an Android port means a thin JNI/Kotlin frontend linking the same
+core, not touching `crypto/`. GrapheneOS specifically (rather than generic
+stock Android) changes the calculus in a few concrete ways:
+
+- **No root, and that's fine — it's the platform's premise, not a gap.**
+  GrapheneOS treats root as a security regression and doesn't support it
+  even via unlock. The only place root would've mattered is raising
+  `RLIMIT_MEMLOCK` for `SecureBuffer`'s `mlock`; without it, fall back to
+  what's already documented (rely on `sodium_memzero`-on-drop, accept that
+  "locked against swap" may not hold). **Footnote, not something to build
+  on:** GrapheneOS's `hardened_malloc` (guard pages, delayed free) means
+  even that degraded fallback isn't landing on stock-Android's baseline —
+  there's mitigation against heap-scraping underneath `SecureBuffer` before
+  it does anything itself. Nice to have; don't design around it.
+
+- **No Google Play Services dependency to accidentally create.** GrapheneOS
+  ships without it (sandboxed Play is opt-in). Anything relying on Firebase
+  Cloud Messaging for push loses that entirely here — but Rootless was
+  never going to use FCM anyway, since "wake the peer via a push server"
+  contradicts "no central server." No conflict, just don't introduce one
+  later by reaching for push notifications as a convenience.
+
+- **F-Droid is a real answer to the trust-bootstrapping problem above, not
+  just a distribution channel.** F-Droid builds from source on its own
+  infrastructure and signs with its own key — the developer's signature
+  isn't even in the loop for what a user installs. That's an independent
+  build + an already-widely-anchored signing authority, solving most of
+  "Future: self-distribution and trust bootstrapping" for free, for this
+  platform. The catch: the whole dependency chain (libsodium, liboqs, and
+  critically Tor) has to build from source under F-Droid's pipeline, no
+  bundled prebuilt binaries. Not hypothetical — Orbot is already on
+  F-Droid, so "compile Tor from source under F-Droid's toolchain" is a
+  solved problem with a real recipe to copy, not something to figure out
+  blind.
+
+- **GrapheneOS's userbase is already conditioned to sideload.** No Play
+  Store to fight; an APK signed with our own key and updated via Obtainium
+  pointed at a GitHub release (or eventually the onion-service self-hosting
+  idea) is a normal workflow for exactly the users this project targets —
+  not an assumption a stock-Android/Play-Store-only port could make.
+
+- **Unchanged: the foreground-service tax.** Staying reachable as an onion
+  service needs a persistent foreground service (visible notification, wake
+  lock) regardless of platform — GrapheneOS runs standard AOSP power
+  management, same as stock Android. **Worth flagging now, not solving
+  now:** a permanently-running foreground service with a Tor subprocess is
+  a fairly distinctive process signature on a device. If "plausible
+  deniability that you're running this at all" is ever part of the threat
+  model, that's in direct tension with staying reachable. Out of scope for
+  a first port — the kind of thing that's easy to forget once "make it
+  technically work" takes over, hence writing it down now rather than
+  later.
+
+- **Concrete prerequisite, not yet done:** no `LICENSE` file exists in this
+  repo, and F-Droid requires an OSI-approved FOSS license to be eligible at
+  all. Needed before this is a real target, not just a nice-to-have.
+
+## Dependency policy
+
+- **libsodium** — resolved via `find_package(unofficial-sodium CONFIG)`
+  (vcpkg) with a `pkg-config` fallback — see `CMakeLists.txt`. Keep both
+  paths working; vcpkg is the only realistic path on Windows, pkg-config is
+  what Linux/macOS users with a system package manager expect.
+- **liboqs** (ML-KEM-1024) — resolved via `find_package(liboqs CONFIG
+  REQUIRED)`, vcpkg-only for now. There's no pkg-config fallback wired up;
+  add one (matching the libsodium pattern) if a non-vcpkg path becomes
+  important, rather than assuming vcpkg forever.
+- Prefer libsodium/liboqs primitives over adding further crypto
+  dependencies. A new dependency here is a larger decision than usual — it
+  expands the audited surface of a tool whose entire value proposition is
+  not leaking anything.
+- Tor is a runtime dependency (external process), never a linked library.

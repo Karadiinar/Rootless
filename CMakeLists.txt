@@ -1,0 +1,65 @@
+cmake_minimum_required(VERSION 3.20)
+project(Rootless LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+# Cross-platform libsodium lookup: prefer vcpkg's config (the standard path
+# on Windows, and equally valid on Mac/Linux), fall back to pkg-config for
+# people using a system package manager (Homebrew, apt, portage, ...).
+find_package(unofficial-sodium CONFIG QUIET)
+if(unofficial-sodium_FOUND)
+    set(SODIUM_TARGET unofficial-sodium::sodium)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+    set(SODIUM_TARGET PkgConfig::SODIUM)
+endif()
+
+# ML-KEM-1024 (post-quantum KEM) for the hybrid handshake. vcpkg-only for
+# now — there is no equivalent pkg-config fallback across Homebrew/apt/
+# portage, so Mac/Linux users without vcpkg will need to install it that
+# way too.
+find_package(liboqs CONFIG REQUIRED)
+
+find_package(Threads REQUIRED)
+
+add_library(rootless_core
+    src/crypto/secure_buffer.cpp
+    src/crypto/dh_keypair.cpp
+    src/crypto/kdf.cpp
+    src/crypto/padding.cpp
+    src/crypto/pq_kem.cpp
+    src/crypto/handshake.cpp
+    src/crypto/double_ratchet.cpp
+    src/core/identity.cpp
+    src/net/tcp_socket.cpp
+    src/net/socks_client.cpp
+    src/net/tor_controller.cpp
+    src/net/frame.cpp
+    src/core/session.cpp
+    src/core/session_manager.cpp
+)
+target_include_directories(rootless_core PUBLIC src)
+target_link_libraries(rootless_core PUBLIC ${SODIUM_TARGET} OQS::oqs Threads::Threads)
+
+if(WIN32)
+    target_link_libraries(rootless_core PUBLIC ws2_32)
+endif()
+
+if(MSVC)
+    target_compile_options(rootless_core PUBLIC /W4)
+else()
+    target_compile_options(rootless_core PUBLIC -Wall -Wextra)
+endif()
+
+add_executable(rootless src/main.cpp)
+target_link_libraries(rootless PRIVATE rootless_core)
+
+enable_testing()
+add_subdirectory(tests)
