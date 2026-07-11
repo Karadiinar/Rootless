@@ -25,11 +25,12 @@ void print_help() {
                "  /listen-local <port>       listen on plain loopback TCP instead (no Tor, for local testing)\n"
                "  /connect <onion-address>   connect to a peer's onion service through Tor's SOCKS proxy\n"
                "  /connect-local <host> <port>  connect over plain loopback TCP instead (no Tor)\n"
-               "  /disconnect                close the active connection\n"
-               "  /safetynumber              show the safety number for the active session (compare it with your peer)\n"
+               "  /who                       list currently connected peers\n"
+               "  /disconnect <peer|all>     close one connection (by fingerprint prefix) or all of them\n"
+               "  /safetynumber <peer>       show the safety number for one peer (by fingerprint prefix)\n"
                "  /help                      show this message\n"
                "  /quit                      exit\n"
-               "  <anything else>           sent as a message to the active connection");
+               "  <anything else>           sent to every currently connected peer");
 }
 
 } // namespace
@@ -44,7 +45,9 @@ int main() {
     std::string my_fingerprint = identity.fingerprint();
     rootless::core::SessionManager manager(std::move(identity));
 
-    manager.set_message_callback([](const std::string& text) { print_line("< " + text); });
+    manager.set_message_callback([](const std::string& peer_fingerprint, const std::string& text) {
+        print_line("< [" + peer_fingerprint.substr(0, 12) + "] " + text);
+    });
     manager.set_status_callback([](const std::string& text) { print_line("* " + text); });
 
     print_line("Rootless — your identity fingerprint: " + my_fingerprint);
@@ -96,10 +99,34 @@ int main() {
                     } else {
                         manager.connect_locally(host, port);
                     }
+                } else if (command == "/who") {
+                    auto peers = manager.connected_peers();
+                    if (peers.empty()) {
+                        print_line("* no connected peers");
+                    } else {
+                        print_line("* connected peers (" + std::to_string(peers.size()) + "):");
+                        for (const auto& peer : peers) {
+                            print_line("*   " + peer.substr(0, 16));
+                        }
+                    }
                 } else if (command == "/disconnect") {
-                    manager.disconnect();
+                    std::string target;
+                    iss >> target;
+                    if (target.empty()) {
+                        print_line("* usage: /disconnect <peer|all>");
+                    } else if (target == "all") {
+                        manager.disconnect_all();
+                    } else {
+                        manager.disconnect(target);
+                    }
                 } else if (command == "/safetynumber") {
-                    print_line("* safety number: " + manager.safety_number());
+                    std::string target;
+                    iss >> target;
+                    if (target.empty()) {
+                        print_line("* usage: /safetynumber <peer>");
+                    } else {
+                        print_line("* safety number: " + manager.safety_number(target));
+                    }
                 } else {
                     print_line("* unknown command: " + command + " (try /help)");
                 }

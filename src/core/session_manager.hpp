@@ -5,20 +5,25 @@
 #include "net/tcp_socket.hpp"
 #include "net/tor_controller.hpp"
 
-#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace rootless::core {
 
-// Ties one Identity to at most one active Session at a time. This
-// project's first working version deliberately supports a single active
-// peer connection (see CLAUDE.md) — multi-peer is a follow-up once this is
-// solid, not a limitation of the underlying Session/crypto/net layers.
+// Ties one Identity to a registry of concurrently active Sessions, one per
+// connected peer, keyed by Session::peer_fingerprint(). A "room" is nothing
+// but the set of peers currently in this registry — it emerges purely from
+// who's been /connect-ed to or accepted, with no dedicated room object,
+// name, or membership protocol. Sending a message fans it out once per
+// registered peer over that peer's own pairwise Session — Session/crypto/
+// net are completely unmodified by this; a group is just several ordinary
+// 1:1 conversations happening at once.
 //
 // The "listen"/"connect" entry points come in a real pair and a local-test
 // pair; they differ only in how the underlying TcpSocket is obtained (a
@@ -49,34 +54,74 @@ public:
     void start_listening_locally(std::uint16_t port);
 
     // Real path: dial a peer's onion address through Tor's SOCKS proxy.
+    // Can be called repeatedly for different peers to build up a mesh; a
+    // duplicate connection to an already-registered peer is dropped (not
+    // thrown) once the handshake reveals the fingerprint — see
+    // adopt_session, the actual enforcement point.
     void connect_via_tor(const std::string& onion_address, std::uint16_t virtual_port = 9999,
                          const std::string& socks_host = "127.0.0.1", std::uint16_t socks_port = 9050);
 
     // Test-mode: plain direct TCP connect, no Tor.
     void connect_locally(const std::string& host, std::uint16_t port);
 
-    // Closes the active session, if any. Safe to call with none active.
-    void disconnect();
+    // Closes the session matched by a unique hex-prefix of its
+    // fingerprint (any length, including the full fingerprint). Throws if
+    // zero or more than one connected peer matches.
+    void disconnect(const std::string& fingerprint_prefix);
 
-    bool has_active_session() const;
-    std::string peer_fingerprint() const; // "" if no active session
+    // Closes every currently connected peer's session. Listening is
+    // unaffected — a fresh incoming connection can still be accepted.
+    void disconnect_all();
 
-    void send_text(const std::string& text); // throws if no active session
-    std::string safety_number() const;       // throws if no active session
+    std::vector<std::string> connected_peers() const; // sorted, full fingerprints; empty if none
+
+    // Fans out over each connected peer's own pairwise Session::send_text —
+    // one independent send per peer, reusing existing crypto/wire code
+    // entirely. A send failing to one peer only drops that one peer (its
+    // own reader thread reaps it); the rest still get the message. Throws
+    // only if there are zero live connected peers.
+    void send_text(const std::string& text);
+
+    // Same prefix-matching as disconnect(). Throws if zero or more than
+    // one connected peer matches.
+    std::string safety_number(const std::string& fingerprint_prefix) const;
 
     // Invoked from whichever thread the event happens on (the accept
-    // thread, the reader thread, or the calling thread itself for
+    // thread, a reader thread, or the calling thread itself for
     // synchronous failures) — callbacks must be safe to call from any
     // thread; the terminal REPL just needs to guard stdout.
-    void set_message_callback(std::function<void(const std::string&)> callback);
+    void set_message_callback(std::function<void(const std::string& peer_fingerprint, const std::string& text)> callback);
     void set_status_callback(std::function<void(const std::string&)> callback);
 
 private:
+    struct SessionEntry {
+        // Reset to nullopt ONLY by this entry's own reader thread, the
+        // moment it detects disconnection — every other code path (a
+        // failed fan-out send, disconnect(), the destructor) only ever
+        // closes the socket and lets that same reader thread notice and
+        // clean up. This single-writer rule is what makes it safe to hand
+        // out a raw Session* to the reader loop without it ever racing
+        // another thread that might destroy the Session out from under it.
+        std::optional<Session> session;
+        std::thread reader_thread;
+    };
+
     void run_accept_loop();
     void adopt_session(Session session);
-    void run_reader_loop();
+    void run_reader_loop(std::string peer_fingerprint);
 
-    void notify_message(const std::string& text);
+    // Joins and erases every entry whose session has already gone (caller
+    // must hold session_mutex_) — a reader thread can't join itself, so
+    // this is the one place that reaping happens, mirroring where the
+    // single-session version used to join its one stale reader_thread_.
+    void reap_dead_entries_locked();
+
+    // Resolves a hex-prefix to exactly one currently-connected peer's full
+    // fingerprint (caller must hold session_mutex_). Throws if zero or
+    // more than one match.
+    std::string resolve_prefix_locked(const std::string& fingerprint_prefix) const;
+
+    void notify_message(const std::string& peer_fingerprint, const std::string& text);
     void notify_status(const std::string& text);
 
     Identity identity_;
@@ -90,16 +135,10 @@ private:
     std::thread accept_thread_;
 
     mutable std::mutex session_mutex_;
-    std::optional<Session> active_session_;
-    // Tracked (never detached) so it can be joined — both at shutdown and
-    // before starting a new one on reconnect — rather than fired-and-
-    // forgotten. A detached thread that outlives this object and then
-    // touches session_mutex_/active_session_ is a use-after-free, not a
-    // theoretical concern: it's the exact bug this replaced.
-    std::thread reader_thread_;
+    std::map<std::string, SessionEntry> sessions_; // key = peer_fingerprint()
 
     std::mutex callback_mutex_;
-    std::function<void(const std::string&)> on_message_;
+    std::function<void(const std::string&, const std::string&)> on_message_;
     std::function<void(const std::string&)> on_status_;
 };
 

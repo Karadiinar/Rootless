@@ -123,6 +123,12 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   REPL smoke test below — fast, always run, and what caught the
   thread-lifetime bug described under `session_manager.cpp`. Also asserts
   both sides derive the same `safety_number()`.
+- `session_manager_test` — a 3-peer mesh (`SessionManager` directly, not
+  raw `Session`s) proving multi-peer support end to end: all three peers
+  end up mutually connected, a message from one fans out to the other two
+  with correct sender attribution, disconnecting one edge (by fingerprint
+  prefix) leaves the other two peers' sessions undisturbed, and all three
+  `SessionManager`s tear down cleanly without hanging.
 
 These `net/` tests run against fake local servers, not real Tor (not
 installed in most dev/CI environments). They — and the full REPL — were
@@ -376,13 +382,65 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   nor movable.
 
 - **`session_manager.{hpp,cpp}`** — `SessionManager`, owning one `Identity`
-  and at most one active `Session` at a time (this first working version
-  deliberately supports a single peer connection — see "What this is" — not
-  a limitation of `Session`/`crypto`/`net`). Two listen entry points
+  and a registry of concurrently active `Session`s, one per connected peer,
+  keyed by `Session::peer_fingerprint()`. Two listen entry points
   (`start_listening_via_tor()` / `start_listening_locally()`) and two
   connect entry points (`connect_via_tor()` / `connect_locally()`) differ
   only in how the `TcpSocket` is obtained; everything after that is
-  identical. Runs an accept-loop thread and a reader-loop thread.
+  identical. Runs one accept-loop thread and one reader-loop thread *per
+  connected peer*.
+
+  **Multi-peer support (implemented) — mesh model, no server, no host
+  mode.** A "room" is nothing but the set of peers currently in the
+  registry — it emerges purely from who's been `/connect`-ed to or
+  accepted, with no dedicated room object, name, or membership protocol.
+  Every pair of participants keeps a completely ordinary pairwise
+  `Session` (full handshake + Double Ratchet, byte-for-byte unmodified);
+  `send_text()` fans a message out once per registered peer over that
+  peer's own `Session::send_text()` — a group is just several ordinary 1:1
+  conversations happening at once, reusing 100% of the existing
+  crypto/wire code. Two scope decisions were made deliberately, not by
+  oversight: **no automated peer discovery/gossip** — `net/frame.{hpp,cpp}`
+  carry opaque length-prefixed byte blobs with zero message-type
+  discriminator anywhere on the wire (`Session::receive_text()`
+  unconditionally parses every post-handshake frame as `EncryptedMessage`),
+  so adding gossip would mean inventing a wire-level type tag; membership
+  stays 100% manual (share onion addresses out-of-band, `/connect` to
+  each) rather than take that on. **No relay/hub** — a possible future
+  bandwidth optimization for larger rooms, not built. The **RAM-only
+  guarantee holds automatically and without any new code**: no membership
+  list, no "recent rooms," nothing about a room persists anywhere —
+  killing any one participant's process instantly wipes their entire view
+  of that room, the same per-`Session` guarantee as single-peer chat, just
+  multiplied across more sessions.
+
+  Registry invariant: only a peer's *own* reader thread ever resets that
+  peer's `SessionEntry::session` to empty. Every other path (a failed
+  fan-out send, `disconnect()`, the destructor) only ever closes that
+  peer's socket and lets its own reader thread notice `receive_text()`
+  failing and clean up — this single-writer rule is what keeps teardown
+  simple and avoids ever touching a `Session` another thread might still
+  be blocked reading from. A reader thread can't join itself, so reaping
+  (join + erase of dead entries) happens once, at the top of
+  `adopt_session()` — the same single reap point the single-peer version
+  already had for its one stale reader thread, generalized to erase-
+  instead-of-overwrite.
+
+  **Known simplifications, not yet fixed (new for multi-peer):** the
+  accept loop still runs each inbound handshake synchronously (as it
+  always has), so a slow/stalled inbound connection can delay accepting
+  others while its handshake is pending — fixing this would need new
+  `TcpSocket` API to make a handshake-in-progress interruptible, out of
+  scope here (see `net/tcp_socket.hpp`'s own note about revisiting
+  blocking I/O if/when multiplexing many peers matters). `send_text()`'s
+  fan-out holds `session_mutex_` across all N sequential blocking
+  per-peer sends, so one stalled peer's socket write can stall every
+  other `SessionManager` operation until it resolves or errors — there's
+  no per-peer send timeout. Neither is a deadlock (verified: the only
+  lock nesting order anywhere is `session_mutex_` → `Session`'s own
+  `ratchet_mutex_`, held only transiently inside `encrypt()`/`decrypt()`,
+  never reversed), just a liveness cost accepted for a manually-formed
+  mesh of a handful of peers.
 
   **Real bug, now fixed — read this before changing any thread lifetime
   here:** the first version spawned the accept-loop and reader-loop threads
@@ -391,42 +449,42 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   the detached reader thread outlived the `SessionManager` object and
   attempted to lock its already-destroyed `session_mutex_`. **A detached
   thread that touches `this` is only safe if you can prove it always exits
-  before the object does; here it clearly didn't.** The fix: both threads
-  are now tracked members (`accept_thread_`, `reader_thread_`), and
-  `~SessionManager()` actively stops them *before* any member gets
-  destroyed — `disconnect()` + `listener_->close()` to force the blocked
-  `recv()`/`accept()` calls to return (relying on `TcpSocket::close()`'s
-  `shutdown()`-first fix, see above), then `join()` both. Don't go back to
-  detaching these threads; do prove any future background thread here is
-  joined before destruction, not just eventually finished.
+  before the object does; here it clearly didn't.** The fix: every
+  background thread is a tracked member (`accept_thread_`, and now one
+  `reader_thread` per registry entry), and `~SessionManager()` actively
+  stops all of them *before* any member gets destroyed — the accept thread
+  first (via `listener_->close()`, guaranteeing no new registry entry can
+  appear from that point on), then every peer's socket is closed (forcing
+  each blocked `recv()` to return, relying on `TcpSocket::close()`'s
+  `shutdown()`-first fix, see above) before joining every reader thread.
+  Don't go back to detaching these threads; do prove any future
+  background thread here is joined before destruction, not just
+  eventually finished.
 
   **Known simplifications, not yet fixed:** only one listener per process
   (calling `start_listening_via_tor()`/`start_listening_locally()` twice
-  throws rather than hot-swapping); a fast `/disconnect` immediately
-  followed by `/connect` can occasionally get spuriously dropped as
-  "already in one" if the old reader thread hasn't finished tearing down
-  yet (retry works); no nickname/presence protocol, so `peer_fingerprint()`
-  (hex Ed25519 identity key) is the only label for who you're talking to.
+  throws rather than hot-swapping); a fast `disconnect()` immediately
+  followed by reconnecting to the same peer can occasionally get
+  spuriously dropped as "already connected to X" if that peer's old reader
+  thread hasn't finished tearing down yet (retry works); no
+  nickname/presence protocol, so `peer_fingerprint()` (hex Ed25519
+  identity key) — which now also doubles as the registry key — is the
+  only label for who you're talking to.
 
 ### `src/main.cpp`
 
 A working IRC-style terminal REPL: `/listen`, `/listen-local <port>`,
-`/connect <onion-address>`, `/connect-local <host> <port>`, `/disconnect`,
-`/help`, `/quit`, and plain text lines sent to the active session. Thin by
-design — all state lives in `SessionManager`, so a future GUI frontend can
-link `rootless_core` and drive the same `SessionManager` API directly
-instead of reimplementing session handling.
+`/connect <onion-address>`, `/connect-local <host> <port>`, `/who` (list
+connected peers), `/disconnect <peer|all>`, `/safetynumber <peer>`,
+`/help`, `/quit`, and plain text lines fanned out to every currently
+connected peer (`<peer>` arguments are matched by a unique hex-prefix of a
+`peer_fingerprint()`). Thin by design — all state lives in
+`SessionManager`, so a future GUI frontend can link `rootless_core` and
+drive the same `SessionManager` API directly instead of reimplementing
+session handling.
 
-### Planned architecture (not yet implemented)
-
-- **Multi-peer support.** `SessionManager` deliberately holds at most one
-  active `Session`; extending this to a registry keyed by peer (IRC-style
-  switching between conversations) is a natural follow-on once the
-  single-peer path has seen more real use, not a redesign of `Session`
-  itself.
-
-When implementing any of the above, keep the module boundaries as sketched
-here (`crypto/` = pure cryptographic primitives with no networking or I/O;
+Keep the module boundaries as sketched throughout this section
+(`crypto/` = pure cryptographic primitives with no networking or I/O;
 `net/` = transport, no knowledge of message plaintext or ratchet state;
 `core/` = glue) so the crypto layer stays independently testable and
 auditable in isolation from the networking layer.
