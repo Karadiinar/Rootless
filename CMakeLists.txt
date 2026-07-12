@@ -27,6 +27,19 @@ endif()
 # way too.
 find_package(liboqs CONFIG REQUIRED)
 
+# Lossless compression (xz/LZMA) for file transfer, chosen over zstd for
+# best-available ratio rather than speed — see crypto/compression.hpp.
+# Same dual-path lookup as libsodium above: vcpkg's config first, pkg-config
+# fallback for system package managers.
+find_package(unofficial-liblzma CONFIG QUIET)
+if(unofficial-liblzma_FOUND)
+    set(LZMA_TARGET unofficial::liblzma::liblzma)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LZMA REQUIRED IMPORTED_TARGET liblzma)
+    set(LZMA_TARGET PkgConfig::LZMA)
+endif()
+
 find_package(Threads REQUIRED)
 
 add_library(rootless_core
@@ -38,6 +51,7 @@ add_library(rootless_core
     src/crypto/handshake.cpp
     src/crypto/double_ratchet.cpp
     src/crypto/safety_number.cpp
+    src/crypto/compression.cpp
     src/core/identity.cpp
     src/net/tcp_socket.cpp
     src/net/socks_client.cpp
@@ -45,9 +59,10 @@ add_library(rootless_core
     src/net/frame.cpp
     src/core/session.cpp
     src/core/session_manager.cpp
+    src/core/file_transfer.cpp
 )
 target_include_directories(rootless_core PUBLIC src)
-target_link_libraries(rootless_core PUBLIC ${SODIUM_TARGET} OQS::oqs Threads::Threads)
+target_link_libraries(rootless_core PUBLIC ${SODIUM_TARGET} OQS::oqs ${LZMA_TARGET} Threads::Threads)
 
 if(WIN32)
     target_link_libraries(rootless_core PUBLIC ws2_32)

@@ -32,6 +32,15 @@ networking code. Core commitments that every design decision must preserve:
   and never leave it. Nobody, including the developer, can decrypt a
   conversation after the fact.
 - **RAM-only** — no message, key, or identity is ever written to disk.
+  **Narrow, deliberate exception: file transfer** (`core/file_transfer.hpp`).
+  Unlike identity keys, ratchet/session state, and chat message text/history
+  — all still absolutely covered by this rule, unchanged — a file being sent
+  already exists on the sender's disk, and a received file's entire purpose
+  is to be saved to the receiver's disk. File *content* is read and written
+  incrementally, one chunk at a time, never held whole in memory and never
+  forced through `SecureBuffer`. See `core/file_transfer.hpp`'s doc comment
+  for the same reasoning at the implementation level — don't read this bullet
+  as license to relax RAM-only for anything else.
 - **Cross-platform** — Windows, macOS, and Linux from one C++ codebase.
 - **Deliberately over-engineered crypto** — latency is a non-issue for text
   and tiny images, so the crypto layer is intentionally maximalist (hybrid
@@ -104,6 +113,11 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   of a hostile implausible message-number gap.
 - `padding_test` — round trip at bucket boundaries, same-bucket sizes pad
   identically, corrupt length prefix is rejected.
+- `compression_test` — round trip for compressible data (verifies it
+  actually shrinks and picks `kXz`), round trip for incompressible/random
+  data (verifies the `kStored` fallback fires instead of expanding it),
+  corrupted-compressed-input is rejected, and an unrecognized method value
+  is rejected.
 - `safety_number_test` — order-independence regardless of argument order,
   sensitivity to either input key changing, and digit/group format sanity.
 - `tcp_socket_test` — `set_recv_timeout()`/`set_send_timeout()`: a recv
@@ -141,6 +155,18 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   doesn't prevent a second, real peer from being accepted afterwards,
   using a short `handshake_timeout_ms` override so the test doesn't wait
   out the real 30s default.
+- `file_transfer_test` — a real loopback `Session` pair (same setup as
+  `session_test`) driving `FileSender`/`FileReceiver` directly: a
+  single-chunk real text file round-trips byte-for-byte with the correct
+  saved filename/path; a multi-chunk transfer (a tiny test-only
+  `chunk_size` override, mirroring `handshake_timeout_ms`'s test-speed
+  precedent, forces exactly 4 chunks out of a small buffer) proves
+  chunking/reassembly actually ran, not just the single-chunk path, and
+  that `chunk_count`/`is_last`/the trailing hash round-trip correctly
+  through the wire envelope; a chunk with corrupted compressed bytes is
+  rejected by decompression itself; a validly-compressed but
+  wrong-content final chunk is caught by the whole-transfer hash check
+  specifically (decompression alone wouldn't catch it).
 
 These `net/` tests run against fake local servers, not real Tor (not
 installed in most dev/CI environments). They — and the full REPL — were
@@ -290,6 +316,43 @@ invariant below.
   message uniformly (text and images alike); don't special-case it away
   for "small" messages.
 
+- **`compression.{hpp,cpp}`** — `compress_chunk()`/`decompress_chunk()`,
+  lossless compression for file transfer (`core/file_transfer.hpp`),
+  applied *before* `pad()`/encryption (compressing ciphertext is useless —
+  it's already high-entropy). Operates on plain `std::vector<unsigned
+  char>`, not `SecureBuffer` — file content is the one deliberate exception
+  to the RAM-only guarantee (see "What this is"), so it doesn't need the
+  guarded/mlocked heap the way message plaintext does.
+
+  **Algorithm: xz/LZMA (liblzma) at preset `9 | LZMA_PRESET_EXTREME`,
+  chosen over zstd.** This project's traffic runs over Tor, where smaller
+  output matters more than compression speed — the same "latency is a
+  non-issue" reasoning this file already applies to the crypto layer,
+  extended to compression. xz reliably beats zstd's ratio, even zstd's own
+  max level, on generic/text data. Honest cost: the extreme preset's
+  encoder can use several hundred MB of working memory and is markedly
+  slower than a speed-tuned preset — acceptable for the current desktop
+  target, but relevant to the planned Android port (see below), where
+  memory headroom is much tighter; `kXzPreset` is a single named constant,
+  easy to lower if that port needs it. `LZMA_CHECK_NONE` is used
+  deliberately — xz's own CRC would be redundant given the cascade AEAD
+  already authenticates every chunk and the whole-transfer hash
+  (`core/file_transfer.hpp`) already catches completeness issues.
+
+  **`CompressionMethod::kStored` fallback is the "best method per file
+  type" mechanism, not a corner case.** Rather than a per-extension lookup
+  table (fragile — wrong/missing extensions, and unable to handle a single
+  mixed-content file like a PDF with both compressible text streams and an
+  incompressible embedded JPEG), each chunk is compressed and the result
+  kept only if it's actually smaller; otherwise the chunk is stored
+  verbatim. This is driven purely by measured per-chunk outcome: a
+  compressible chunk shrinks, an already-compressed-media chunk falls back
+  automatically — more granular than guessing a whole file's type up
+  front, since different chunks of the same file can and do get different
+  treatment. `CompressionMethod` has room to grow (e.g. a future
+  specialized image/video-aware codec as a new method ID) without
+  redesigning `FileChunkEnvelope`.
+
 ### Implemented — `src/net/`
 
 Transport primitives, no knowledge of message plaintext or ratchet state.
@@ -322,8 +385,10 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   from another thread, this is why `close()` — not some other mechanism —
   is the right tool, and why it must keep doing `shutdown()` first.
 
-- **`frame.{hpp,cpp}`** — `WireWriter`/`WireReader` (u32/fixed-array/
-  length-prefixed byte helpers) and `send_frame()`/`recv_frame()` (a
+- **`frame.{hpp,cpp}`** — `WireWriter`/`WireReader` (u8/u32/u64/fixed-array/
+  length-prefixed byte helpers — u64 is written/read as two u32s, big-endian,
+  needed since a transferred file can exceed 4 GiB even though any single
+  *frame* stays capped below) and `send_frame()`/`recv_frame()` (a
   4-byte big-endian length prefix, then that many bytes). `TcpSocket` only
   gives a raw byte stream with no message boundaries; this is the framing
   every message this project sends over the wire uses, handshake messages
@@ -387,6 +452,41 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   `SessionManager`, which is what lets `session_test` exercise the whole
   handshake+ratchet+framing stack with no Tor involved.
 
+  **Message envelopes (implemented) — `core/envelope.hpp`.** There is no
+  message-type tag anywhere on the wire (`net::send_frame()`/`recv_frame()`
+  carry opaque length-prefixed blobs) — every plaintext that goes into
+  `pad()` now starts with a 1-byte `MessageKind` (`Text` / `FileMetadata` /
+  `FileChunk`), written and read *inside* the encrypted plaintext, not as a
+  new unencrypted wire-level byte, specifically so a network observer
+  learns nothing about message type — consistent with this project's
+  existing padding-driven traffic-analysis stance. `Session::receive()` is
+  the one low-level primitive that decrypts+unpads a message and reports
+  which kind it was (`ReceivedEnvelope`); `receive_text()` is just
+  `receive()` plus a kind check, kept because most callers (and tests) only
+  ever expect text and shouldn't have to pattern-match a variant for that.
+  A single `receive()` rather than parallel `receive_text()`/
+  `receive_file_metadata()`/`receive_file_chunk()` methods is deliberate:
+  you can't know what arrived until *after* decrypting it, so a caller
+  blocking on "whatever comes next" (`SessionManager::run_reader_loop()`)
+  needs exactly one call, not several to guess between — and it avoids
+  triplicating `receive_text()`'s correctness-sensitive lock-scoping
+  (blocking socket I/O deliberately outside `ratchet_mutex_`) across three
+  copies. `send_file_metadata()`/`send_file_chunk()` mirror `send_text()`
+  exactly (serialize an envelope, then the same pad+encrypt+send_frame
+  tail, now shared via a private `send_serialized_envelope()` helper).
+
+  **Traffic-analysis honesty callout.** `pad()`'s bucket scheme
+  (256B/1KB/4KB/16KB/64KB, then 64KB multiples) was designed for "text and
+  tiny images." A multi-MB `FileChunk` envelope blows straight past that
+  regime — a network observer watching only padded-frame sizes (never
+  decrypting anything) can tell "a bulk file transfer just started" from
+  seeing several ~`kFileChunkSize`-bucketed frames in a row, even though
+  the exact byte count within that bucket stays hidden. This is a real,
+  deliberately-deferred gap, not something silently accepted as fine — a
+  proper fix (one universal frame size for every message, file chunks
+  included) directly conflicts with wanting an I/O-efficient chunk size for
+  large files, so it isn't a quick follow-up.
+
   **Handshake timeout + permanent send timeout (implemented).** Both
   factories take an optional `handshake_timeout_ms` (default
   `kHandshakeTimeoutMs`, 30s) applied to the socket via
@@ -425,7 +525,36 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   `handshake_timeout_ms` (passed through to every
   `Session::from_*_handshake()` call this manager makes) — it exists
   mainly so tests can use a short override instead of waiting out the real
-  default; see `session_manager_test`'s stalled-inbound-connection case.
+  default; see `session_manager_test`'s stalled-inbound-connection case —
+  and an optional `downloads_dir` (default `"rootless_downloads"`, created
+  lazily on first received file, not eagerly in the constructor) that a
+  future GUI/TUI frontend can point at a real platform Downloads folder
+  without touching `core/` at all.
+
+  **File transfer (implemented) — `send_file()`, `core/file_transfer.hpp`,
+  and `run_reader_loop()`'s dispatch.** `send_file()` mirrors `send_text()`'s
+  contract (runs on the caller's thread, blocking; a per-peer failure
+  closes that one entry and moves on; throws only if there are zero live
+  peers) but handles peers one at a time, in full, before moving to the
+  next — a stalled peer only ever delays its own transfer, not everyone
+  else's (see the locking writeup below for why this isn't simply "compress
+  each chunk once, fan it out to every peer"). On the receive side,
+  `run_reader_loop()` now calls `Session::receive()` and switches on
+  `MessageKind`: `FileMetadata` opens a `core::FileReceiver` (keyed by
+  `{peer_fingerprint, transfer_id}` in a new `file_receivers_` map, guarded
+  by its own `file_transfer_mutex_` — deliberately separate from
+  `session_mutex_`, since file-transfer reassembly bookkeeping has nothing
+  to do with the registry's own carefully-reasoned-about locking and
+  entangling the two would only make that reasoning harder to follow);
+  `FileChunk` looks up the matching receiver and calls `accept_chunk()`,
+  firing the new `set_file_received_callback()` once the last chunk is
+  verified. **Any exception from this path — an unknown transfer, a hash
+  mismatch, a disk failure — propagates through the same `catch` that
+  already tears down a session on a corrupted ratchet message; a failed
+  file transfer takes down the whole session, not just itself.** Deliberate,
+  not an oversight: consistent with how every other received-message
+  validation failure is already handled here (all-or-nothing), rather than
+  quietly introducing a more forgiving path just for files.
 
   **Multi-peer support (implemented) — mesh model, no server, no host
   mode.** A "room" is nothing but the set of peers currently in the
@@ -516,6 +645,35 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   If that assumption stops holding, the `shared_ptr` refactor above is the
   next escalation step, not a speculative rewrite to build now.
 
+  **`send_file()`'s locking — read this before mirroring
+  `run_reader_loop()`'s snapshot pattern for any future sending code.** A
+  multi-chunk file transfer obviously can't hold `session_mutex_` for the
+  whole thing the way `send_text()` holds it for one message — that would
+  turn "one stalled peer" into "the entire mesh is unresponsive for the
+  duration of a multi-gigabyte transfer." The *wrong* fix, tempting because
+  it looks identical to an already-proven-safe pattern: snapshot a raw
+  `Session*` under `session_mutex_`, release the lock, then do the whole
+  transfer's blocking I/O outside it — exactly what `run_reader_loop()`
+  already does for receiving. That pattern is only safe there because a
+  reader thread is the *sole* writer of its own registry entry (the
+  single-writer invariant above); a sending thread is a *different* thread
+  than that peer's reader thread, so the reader could concurrently
+  `reset()` the `Session` — destroying it — while a stale send-side pointer
+  was still mid-flight. `send_text()` avoids this only by holding the lock
+  across its *entire* send. `send_file()`'s actual design: `session_mutex_`
+  is held for exactly one `send_file_metadata()`/`send_file_chunk()` call
+  at a time — chunk granularity, not transfer granularity — released
+  during the disk-read+compress work between chunks (which never touches
+  `sessions_` anyway). This bounds any other caller's worst-case wait on
+  `session_mutex_` to one chunk send (`<= kSendTimeoutMs`), a strictly
+  better bound than `send_text()`'s own `N × kSendTimeoutMs`, without
+  needing the `shared_ptr` refactor. **Consequence, not a bug**: two
+  concurrent `send_file()` calls to the same peer can have their chunks
+  legitimately interleave on the wire between transfers (no byte-level
+  corruption — each chunk send still completes atomically while holding
+  the lock) — this is exactly why `FileChunkEnvelope::transfer_id` exists,
+  to demultiplex on receipt, not a cosmetic field.
+
   **Real bug, now fixed — read this before changing any thread lifetime
   here:** the first version spawned the accept-loop and reader-loop threads
   and immediately `.detach()`ed them (fire-and-forget). A manual two-process
@@ -545,6 +703,56 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   identity key) — which now also doubles as the registry key — is the
   only label for who you're talking to.
 
+- **`file_transfer.{hpp,cpp}`** — `FileSender`/`FileReceiver` and
+  `sanitize_and_resolve_save_path()`, the disk I/O and per-transfer
+  reassembly bookkeeping behind `SessionManager::send_file()`/the
+  `FileMetadata`/`FileChunk` dispatch above. A separate file from
+  `session.cpp`/`session_manager.cpp` deliberately: unlike those files'
+  stateless per-call `send_text()`/`receive_text()` pattern, this is a
+  stateful, multi-message concern (open/read/write file handles, sanitize
+  a peer-controlled filename, track chunk sequencing and a running hash
+  across many messages) — the same "one file per concern" precedent as
+  `padding.cpp` staying separate from `double_ratchet.cpp` in `crypto/`.
+  `FileSender` reads the source file incrementally, `kFileChunkSize`
+  (8 MiB — see the frame-size accounting comment in the header) at a time,
+  compressing each chunk independently and updating a running
+  `crypto_generichash` (BLAKE2b-256) over the *original* bytes.
+  `FileReceiver` writes each chunk's decompressed bytes to disk as it
+  arrives — never buffering a whole file in memory — and verifies the
+  final chunk's `whole_file_hash` before reporting the transfer complete.
+
+  **This hash is a completeness check, not an authentication layer —
+  don't mistake it for one.** The cascade AEAD already authenticates every
+  chunk's contents against tampering; what it can't catch is a chunk
+  silently dropped, duplicated, or delivered out of order (a bug, not an
+  attack — a malicious sender controls both the chunks and the hash it
+  sends, so this buys zero protection against a hostile peer).
+  `FileReceiver::accept_chunk()` separately enforces strictly sequential
+  `chunk_index` per transfer, which is legitimate rather than overly
+  strict here — TCP preserves order and one transfer's chunks are always
+  sent by a single thread in program order (see `send_file()`'s locking
+  writeup above).
+
+  **Path-traversal safety (`sanitize_and_resolve_save_path()`) — the
+  filename is fully attacker-controlled, this is a real risk, not a
+  hypothetical one.** `std::filesystem::path(...).filename()` strips
+  directory components (neutralizing `../../etc/passwd`-style traversal)
+  but isn't sufficient alone — also rejected/replaced: empty/`"."`/`".."`
+  results, embedded NUL bytes (a length-prefixed wire field can legally
+  contain one), and Windows-reserved device names/characters (`CON`,
+  `COM1`-`9`, `LPT1`-`9`, `< > : " | ? *`), since this project targets
+  Windows too. **The actual enforced guarantee** isn't any of that
+  filtering, though — it's composing the candidate path via
+  `std::filesystem::path` (never string concatenation) and asserting
+  `candidate.parent_path() == canonical(downloads_dir)` before ever
+  opening the output file, throwing otherwise. Everything upstream shrinks
+  the attack surface; that one check is what actually prevents escaping
+  `downloads_dir`, independent of whatever the filtering missed. Collision
+  avoidance (`" (2)"`, `" (3)"`, ...) is capped at a bounded retry count —
+  same "hostile peer can't force unbounded work" discipline as
+  `frame.cpp`'s `kMaxFrameSize` and `double_ratchet.cpp`'s
+  `kMaxSkipPerRatchetEvent`.
+
 ### `src/main.cpp`
 
 A working IRC-style terminal REPL: `/listen`, `/listen-local <port>`,
@@ -556,6 +764,13 @@ connected peer (`<peer>` arguments are matched by a unique hex-prefix of a
 `SessionManager`, so a future GUI frontend can link `rootless_core` and
 drive the same `SessionManager` API directly instead of reimplementing
 session handling.
+
+**Not yet wired up here:** `SessionManager::send_file()` and
+`set_file_received_callback()` exist and are tested (`file_transfer_test`),
+but there is no `/sendfile <path>` REPL command yet — a small, one-line
+addition (parse the path, call `send_file()`, catch-and-print on
+`std::exception`, same pattern every other command already uses) whenever
+someone picks it up next.
 
 Keep the module boundaries as sketched throughout this section
 (`crypto/` = pure cryptographic primitives with no networking or I/O;
@@ -757,7 +972,14 @@ undo the whole RAM-only guarantee.
   REQUIRED)`, vcpkg-only for now. There's no pkg-config fallback wired up;
   add one (matching the libsodium pattern) if a non-vcpkg path becomes
   important, rather than assuming vcpkg forever.
-- Prefer libsodium/liboqs primitives over adding further crypto
+- **liblzma** (xz, for file-transfer compression — `crypto/compression.hpp`)
+  — resolved the same dual-path way as libsodium:
+  `find_package(unofficial-liblzma CONFIG QUIET)` (vcpkg) with a
+  `pkg-config` fallback (module `liblzma`), since unlike liboqs it has both
+  packaging paths available. Chosen over zstd specifically for
+  ratio over speed, given this project's Tor-routed traffic — see
+  `compression.{hpp,cpp}`'s entry above for the full reasoning.
+- Prefer libsodium/liboqs/liblzma primitives over adding further
   dependencies. A new dependency here is a larger decision than usual — it
   expands the audited surface of a tool whose entire value proposition is
   not leaking anything.

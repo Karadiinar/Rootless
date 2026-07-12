@@ -14,7 +14,9 @@ namespace rootless::net {
 // handing them to send_frame() below.
 class WireWriter {
 public:
+    void write_u8(std::uint8_t v);
     void write_u32(std::uint32_t v);
+    void write_u64(std::uint64_t v); // big-endian, written as two write_u32 calls (high 32 bits, then low)
     void write_bytes(const unsigned char* data, std::size_t len);
 
     template <std::size_t N> void write_array(const std::array<unsigned char, N>& arr) { write_bytes(arr.data(), N); }
@@ -38,7 +40,9 @@ class WireReader {
 public:
     explicit WireReader(std::vector<unsigned char> data) : buf_(std::move(data)) {}
 
+    std::uint8_t read_u8();
     std::uint32_t read_u32();
+    std::uint64_t read_u64();
     void read_bytes(unsigned char* out, std::size_t len);
 
     template <std::size_t N> std::array<unsigned char, N> read_array() {

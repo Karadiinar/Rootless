@@ -2,13 +2,18 @@
 
 #include "net/socks_client.hpp"
 
+#include <sodium.h>
+
+#include <filesystem>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace rootless::core {
 
-SessionManager::SessionManager(Identity identity, std::uint32_t handshake_timeout_ms)
-    : identity_(std::move(identity)), handshake_timeout_ms_(handshake_timeout_ms) {}
+SessionManager::SessionManager(Identity identity, std::uint32_t handshake_timeout_ms, std::string downloads_dir)
+    : identity_(std::move(identity)), handshake_timeout_ms_(handshake_timeout_ms),
+      downloads_dir_(std::move(downloads_dir)) {}
 
 SessionManager::~SessionManager() {
     // Every background thread here touches `this` (session_mutex_,
@@ -154,6 +159,69 @@ void SessionManager::send_text(const std::string& text) {
     }
 }
 
+void SessionManager::send_file(const std::string& local_path) {
+    std::vector<std::string> peers = connected_peers();
+    std::size_t sent_to = 0;
+
+    for (const auto& fingerprint : peers) {
+        FileSender sender = FileSender::open(local_path); // outside any lock — disk I/O, one reader per peer
+        std::array<unsigned char, 16> transfer_id{};
+        randombytes_buf(transfer_id.data(), transfer_id.size());
+
+        bool have_peer = false;
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            auto it = sessions_.find(fingerprint);
+            have_peer = it != sessions_.end() && it->second.session.has_value();
+            if (have_peer) {
+                ++sent_to;
+                try {
+                    it->second.session->send_file_metadata(sender.metadata(transfer_id));
+                } catch (const std::exception&) {
+                    it->second.session->close();
+                    have_peer = false;
+                }
+            }
+        }
+        if (!have_peer) {
+            continue;
+        }
+
+        // session_mutex_ is only ever held for exactly one send_file_chunk()
+        // call at a time here — never across the disk-read+compress work
+        // between chunks, and never across the whole multi-chunk transfer.
+        // Mirroring run_reader_loop()'s "snapshot a raw Session*, release
+        // the lock" pattern instead would be unsafe here: that pattern is
+        // only safe because a reader thread is the sole writer of its own
+        // registry entry, but a sending thread is a *different* thread than
+        // that peer's reader thread, so the reader could concurrently
+        // reset() the Session — destroying it — while a stale pointer here
+        // was still mid-flight. Per-chunk locking bounds the worst-case
+        // stall to any other SessionManager caller to one chunk send
+        // (<= kSendTimeoutMs), not the whole transfer.
+        std::uint32_t chunk_index = 0;
+        while (sender.has_more_chunks()) {
+            FileChunkEnvelope chunk = sender.next_chunk(transfer_id, chunk_index++); // disk read + compress, OUTSIDE the lock
+
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            auto it = sessions_.find(fingerprint);
+            if (it == sessions_.end() || !it->second.session.has_value()) {
+                break; // peer gone mid-transfer
+            }
+            try {
+                it->second.session->send_file_chunk(chunk);
+            } catch (const std::exception&) {
+                it->second.session->close();
+                break;
+            }
+        }
+    }
+
+    if (sent_to == 0) {
+        throw std::runtime_error("not connected to any peer");
+    }
+}
+
 std::string SessionManager::safety_number(const std::string& fingerprint_prefix) const {
     std::lock_guard<std::mutex> lock(session_mutex_);
     std::string fingerprint = resolve_prefix_locked(fingerprint_prefix);
@@ -171,6 +239,12 @@ void SessionManager::set_status_callback(std::function<void(const std::string&)>
     on_status_ = std::move(callback);
 }
 
+void SessionManager::set_file_received_callback(
+    std::function<void(const std::string&, const std::string&, const std::string&, std::uint64_t)> callback) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    on_file_received_ = std::move(callback);
+}
+
 void SessionManager::notify_message(const std::string& peer_fingerprint, const std::string& text) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     if (on_message_) {
@@ -182,6 +256,14 @@ void SessionManager::notify_status(const std::string& text) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     if (on_status_) {
         on_status_(text);
+    }
+}
+
+void SessionManager::notify_file_received(const std::string& peer_fingerprint, const std::string& display_filename,
+                                          const std::string& save_path, std::uint64_t total_bytes) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    if (on_file_received_) {
+        on_file_received_(peer_fingerprint, display_filename, save_path, total_bytes);
     }
 }
 
@@ -277,9 +359,56 @@ void SessionManager::run_reader_loop(std::string peer_fingerprint) {
             session = &*it->second.session;
         }
 
-        std::string text;
+        // Any exception here — a corrupted ratchet message, an unknown
+        // file-chunk transfer, a hash mismatch, a disk failure while
+        // reassembling a received file — tears down the whole session, not
+        // just one file transfer. Deliberate: consistent with how every
+        // other received-message validation failure is already handled
+        // (all-or-nothing), not a new, more forgiving path introduced
+        // quietly just for file transfer.
         try {
-            text = session->receive_text();
+            ReceivedEnvelope envelope = session->receive();
+            switch (envelope.kind) {
+            case MessageKind::Text: {
+                notify_message(peer_fingerprint, std::get<TextEnvelope>(envelope.payload).text);
+                break;
+            }
+            case MessageKind::FileMetadata: {
+                const auto& meta = std::get<FileMetadataEnvelope>(envelope.payload);
+                notify_status("incoming file '" + meta.filename + "' (" + std::to_string(meta.total_original_size) +
+                              " bytes) from " + peer_fingerprint);
+                FileReceiver receiver = FileReceiver::begin(meta, downloads_dir_); // disk I/O, outside file_transfer_mutex_
+                std::lock_guard<std::mutex> file_lock(file_transfer_mutex_);
+                file_receivers_.emplace(std::make_pair(peer_fingerprint, meta.transfer_id), std::move(receiver));
+                break;
+            }
+            case MessageKind::FileChunk: {
+                const auto& chunk = std::get<FileChunkEnvelope>(envelope.payload);
+                std::string display_filename;
+                std::string save_path;
+                bool complete = false;
+                {
+                    std::lock_guard<std::mutex> file_lock(file_transfer_mutex_);
+                    auto it = file_receivers_.find(std::make_pair(peer_fingerprint, chunk.transfer_id));
+                    if (it == file_receivers_.end()) {
+                        throw std::runtime_error("received a file chunk with no matching FileMetadata (unknown transfer)");
+                    }
+                    complete = it->second.accept_chunk(chunk);
+                    if (complete) {
+                        display_filename = it->second.display_filename();
+                        save_path = it->second.save_path();
+                        file_receivers_.erase(it);
+                    }
+                }
+                if (complete) {
+                    std::error_code ec;
+                    auto size = std::filesystem::file_size(save_path, ec);
+                    notify_file_received(peer_fingerprint, display_filename, save_path,
+                                         ec ? 0 : static_cast<std::uint64_t>(size));
+                }
+                break;
+            }
+            }
         } catch (const std::exception&) {
             std::lock_guard<std::mutex> lock(session_mutex_);
             auto it = sessions_.find(peer_fingerprint);
@@ -289,8 +418,6 @@ void SessionManager::run_reader_loop(std::string peer_fingerprint) {
             notify_status("disconnected from " + peer_fingerprint);
             return;
         }
-
-        notify_message(peer_fingerprint, text);
     }
 }
 

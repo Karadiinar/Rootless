@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/envelope.hpp"
 #include "core/identity.hpp"
 #include "crypto/double_ratchet.hpp"
 #include "net/tcp_socket.hpp"
@@ -71,13 +72,35 @@ public:
     Session(Session&&) noexcept = default;
     Session& operator=(Session&&) noexcept = default;
 
-    // Pads, encrypts, and sends one text message.
+    // Pads, encrypts, and sends one text message. Implemented on top of
+    // send_serialized_envelope() below — see receive()'s doc comment for
+    // why there's one shared envelope machinery instead of parallel
+    // text/file send paths.
     void send_text(const std::string& text);
 
     // Blocks until one message arrives, decrypts and unpads it. Throws
-    // std::runtime_error if the connection closes or a message fails to
-    // authenticate.
+    // std::runtime_error if the connection closes, a message fails to
+    // authenticate, or (unlike receive() below) the message that arrived
+    // wasn't a text message.
     std::string receive_text();
+
+    // Sends one file-transfer envelope each. See core/envelope.hpp for the
+    // field semantics and core/file_transfer.hpp for how a whole file gets
+    // turned into one FileMetadataEnvelope followed by many
+    // FileChunkEnvelopes.
+    void send_file_metadata(const FileMetadataEnvelope& metadata);
+    void send_file_chunk(const FileChunkEnvelope& chunk);
+
+    // Low-level receive: blocks until one message arrives, decrypts,
+    // unpads, and reports which kind of envelope it was. There is no
+    // message-type tag anywhere on the wire (see MessageKind's doc
+    // comment) — the only way to know what arrived is to decrypt it first,
+    // so a caller blocking on "whatever comes next" (SessionManager's
+    // reader loop) needs exactly this one call, not a choice of several
+    // single-purpose receive methods to guess between. receive_text() is
+    // just this call plus a kind check, kept for callers (and tests) that
+    // only ever expect text.
+    ReceivedEnvelope receive();
 
     // Closes the underlying socket (e.g. to unblock a concurrent
     // receive_text() call from another thread so it can notice the
@@ -98,6 +121,11 @@ public:
 private:
     Session(net::TcpSocket socket, crypto::DoubleRatchet ratchet, std::array<unsigned char, 32> local_identity_key,
             std::array<unsigned char, 32> peer_identity_key, std::vector<unsigned char> associated_data);
+
+    // Shared pad+encrypt+send_frame tail used by send_text()/
+    // send_file_metadata()/send_file_chunk() — each just serializes its own
+    // envelope kind (session.cpp) and hands the bytes here.
+    void send_serialized_envelope(const std::vector<unsigned char>& serialized_envelope);
 
     net::TcpSocket socket_;
     crypto::DoubleRatchet ratchet_;

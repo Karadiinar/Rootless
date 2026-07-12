@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/file_transfer.hpp"
 #include "core/identity.hpp"
 #include "core/session.hpp"
 #include "net/tcp_socket.hpp"
 #include "net/tor_controller.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -12,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace rootless::core {
@@ -37,8 +40,12 @@ public:
     // this manager makes; the default matches Session's own default. The
     // parameter exists mainly for tests that want a short timeout so a
     // stalled-handshake regression test doesn't have to wait out the real
-    // default (see session_manager_test.cpp).
-    explicit SessionManager(Identity identity, std::uint32_t handshake_timeout_ms = kHandshakeTimeoutMs);
+    // default (see session_manager_test.cpp). downloads_dir is where
+    // send_file()-received files get saved (created lazily on first use,
+    // not eagerly here) — a future GUI/TUI frontend can point this at a
+    // real platform Downloads folder without touching core/ at all.
+    explicit SessionManager(Identity identity, std::uint32_t handshake_timeout_ms = kHandshakeTimeoutMs,
+                            std::string downloads_dir = "rootless_downloads");
     ~SessionManager();
 
     SessionManager(const SessionManager&) = delete;
@@ -88,6 +95,19 @@ public:
     // only if there are zero live connected peers.
     void send_text(const std::string& text);
 
+    // Compresses (crypto::compress_chunk(), per chunk, keeping whichever is
+    // smaller) and sends local_path to every connected peer, chunked (see
+    // file_transfer.hpp's kFileChunkSize). Runs on the caller's thread,
+    // blocking, same contract as send_text() — but unlike send_text(),
+    // session_mutex_ is only held for one chunk send at a time, not the
+    // whole multi-chunk transfer (see session_manager.cpp for why holding
+    // it for the whole transfer would be unsafe, not just slow). Peers are
+    // handled one at a time, in full, before moving to the next — a
+    // stalled peer only ever delays its own transfer. A failure to one
+    // peer closes that one entry and moves on to the next, same as
+    // send_text(); throws only if there are zero live connected peers.
+    void send_file(const std::string& local_path);
+
     // Same prefix-matching as disconnect(). Throws if zero or more than
     // one connected peer matches.
     std::string safety_number(const std::string& fingerprint_prefix) const;
@@ -98,6 +118,14 @@ public:
     // thread; the terminal REPL just needs to guard stdout.
     void set_message_callback(std::function<void(const std::string& peer_fingerprint, const std::string& text)> callback);
     void set_status_callback(std::function<void(const std::string&)> callback);
+
+    // Invoked once per successfully received and hash-verified file
+    // transfer (see file_transfer.hpp's FileReceiver), from whichever
+    // reader thread the last chunk happened to land on.
+    void set_file_received_callback(
+        std::function<void(const std::string& peer_fingerprint, const std::string& display_filename,
+                           const std::string& save_path, std::uint64_t total_bytes)>
+            callback);
 
 private:
     struct SessionEntry {
@@ -129,9 +157,12 @@ private:
 
     void notify_message(const std::string& peer_fingerprint, const std::string& text);
     void notify_status(const std::string& text);
+    void notify_file_received(const std::string& peer_fingerprint, const std::string& display_filename,
+                              const std::string& save_path, std::uint64_t total_bytes);
 
     Identity identity_;
     std::uint32_t handshake_timeout_ms_;
+    std::string downloads_dir_;
 
     std::optional<net::TorController> tor_controller_;
 
@@ -144,9 +175,18 @@ private:
     mutable std::mutex session_mutex_;
     std::map<std::string, SessionEntry> sessions_; // key = peer_fingerprint()
 
+    // Deliberately a separate lock from session_mutex_ rather than reusing
+    // it — file-transfer reassembly bookkeeping (many messages spanning
+    // one transfer) has nothing to do with the registry's own carefully
+    // reasoned-about locking, and entangling the two would only make that
+    // reasoning harder to follow for no benefit.
+    std::mutex file_transfer_mutex_;
+    std::map<std::pair<std::string, std::array<unsigned char, 16>>, FileReceiver> file_receivers_;
+
     std::mutex callback_mutex_;
     std::function<void(const std::string&, const std::string&)> on_message_;
     std::function<void(const std::string&)> on_status_;
+    std::function<void(const std::string&, const std::string&, const std::string&, std::uint64_t)> on_file_received_;
 };
 
 } // namespace rootless::core

@@ -13,11 +13,18 @@ namespace {
 constexpr std::uint32_t kMaxFrameSize = 16u * 1024u * 1024u;
 } // namespace
 
+void WireWriter::write_u8(std::uint8_t v) { buf_.push_back(static_cast<unsigned char>(v)); }
+
 void WireWriter::write_u32(std::uint32_t v) {
     buf_.push_back(static_cast<unsigned char>((v >> 24) & 0xff));
     buf_.push_back(static_cast<unsigned char>((v >> 16) & 0xff));
     buf_.push_back(static_cast<unsigned char>((v >> 8) & 0xff));
     buf_.push_back(static_cast<unsigned char>(v & 0xff));
+}
+
+void WireWriter::write_u64(std::uint64_t v) {
+    write_u32(static_cast<std::uint32_t>((v >> 32) & 0xffffffffu));
+    write_u32(static_cast<std::uint32_t>(v & 0xffffffffu));
 }
 
 void WireWriter::write_bytes(const unsigned char* data, std::size_t len) { buf_.insert(buf_.end(), data, data + len); }
@@ -27,11 +34,23 @@ void WireWriter::write_length_prefixed(const std::vector<unsigned char>& bytes) 
     write_bytes(bytes.data(), bytes.size());
 }
 
+std::uint8_t WireReader::read_u8() {
+    unsigned char tmp;
+    read_bytes(&tmp, 1);
+    return tmp;
+}
+
 std::uint32_t WireReader::read_u32() {
     unsigned char tmp[4];
     read_bytes(tmp, 4);
     return (static_cast<std::uint32_t>(tmp[0]) << 24) | (static_cast<std::uint32_t>(tmp[1]) << 16) |
            (static_cast<std::uint32_t>(tmp[2]) << 8) | static_cast<std::uint32_t>(tmp[3]);
+}
+
+std::uint64_t WireReader::read_u64() {
+    std::uint64_t high = read_u32();
+    std::uint64_t low = read_u32();
+    return (high << 32) | low;
 }
 
 void WireReader::read_bytes(unsigned char* out, std::size_t len) {
