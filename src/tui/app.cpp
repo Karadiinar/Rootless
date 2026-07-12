@@ -45,12 +45,33 @@ ftxui::Color color_for(LogKind kind) {
     return Color::Default;
 }
 
+// Diffs connected_peers() before/after a connect attempt to learn which
+// fingerprint just joined — SessionManager::connect_via_tor() itself is
+// void (throws on failure), so this is the only way a caller learns which
+// peer it actually just connected to, needed for TOFU-pinning comparisons
+// in submit_line()'s /connect branch. Mirrors src/main.cpp's identical
+// helper.
+std::string newly_connected_fingerprint(const std::vector<std::string>& before,
+                                        const std::vector<std::string>& after) {
+    for (const auto& fp : after) {
+        if (std::find(before.begin(), before.end(), fp) == before.end()) {
+            return fp;
+        }
+    }
+    return "";
+}
+
 } // namespace
 
-App::App(core::SessionManager& manager, std::string own_fingerprint)
-    : manager_(manager), own_fingerprint_(std::move(own_fingerprint)) {
+App::App(core::SessionManager& manager, std::string own_fingerprint, std::optional<core::LocalVault>& vault,
+        std::optional<crypto::SecureBuffer>& vault_password)
+    : manager_(manager), own_fingerprint_(std::move(own_fingerprint)), vault_(vault), vault_password_(vault_password) {
     push_log(LogKind::Status, "Rootless — your identity fingerprint: " + own_fingerprint_);
-    push_log(LogKind::Status, "(this identity exists only in RAM and will vanish when this process exits)");
+    if (vault_.has_value()) {
+        push_log(LogKind::Status, "(persistent identity — unlocking with the same password brings this back next time)");
+    } else {
+        push_log(LogKind::Status, "(this identity exists only in RAM and will vanish when this process exits)");
+    }
     push_help();
 }
 
@@ -107,13 +128,18 @@ void App::push_help() {
     push_log(LogKind::Status, "  /listen                        bring up a real onion service (needs Tor running)");
     push_log(LogKind::Status,
              "  /listen-local <port>            listen on plain loopback TCP (no Tor, for local testing)");
-    push_log(LogKind::Status, "  /connect <onion-address>        connect through Tor's SOCKS proxy");
+    push_log(LogKind::Status,
+             "  /connect <address|nick> [--trust-new-key]  connect via onion address or a saved contact's nickname");
     push_log(LogKind::Status, "  /connect-local <host> <port>    connect over plain loopback TCP (no Tor)");
     push_log(LogKind::Status, "  /who                            list currently connected peers");
     push_log(LogKind::Status, "  /disconnect <peer|all>          close one connection or all of them");
     push_log(LogKind::Status, "  /safetynumber <peer>            show the safety number for one peer");
     push_log(LogKind::Status,
              "  /sendfile <path>                compress, encrypt, and send a file to every connected peer");
+    push_log(LogKind::Status, "  /mycard                         print your contact card (needs /listen first)");
+    push_log(LogKind::Status, "  /addcontact <card> <nick> [--overwrite]  save a friend's contact card");
+    push_log(LogKind::Status, "  /enablecontacts [agree]         enable local encrypted contacts storage");
+    push_log(LogKind::Status, "  /contacts                       list saved contacts");
     push_log(LogKind::Status, "  /help                           show this message");
     push_log(LogKind::Status, "  /quit                           exit");
     push_log(LogKind::Status, "  <anything else>                sent as a message to every currently connected peer");
@@ -150,7 +176,14 @@ void App::submit_line(const std::string& line) {
         } else if (command == "/help") {
             push_help();
         } else if (command == "/listen") {
-            std::string onion = manager_.start_listening_via_tor();
+            std::optional<std::vector<unsigned char>> saved_key =
+                vault_.has_value() ? vault_->onion_private_key_blob() : std::nullopt;
+            bool persist = vault_.has_value();
+            std::string onion = manager_.start_listening_via_tor(saved_key, persist);
+            listen_onion_address_ = onion;
+            if (persist && !saved_key.has_value() && manager_.onion_private_key_blob().has_value()) {
+                vault_->save_onion_key(*manager_.onion_private_key_blob());
+            }
             listen_status_ = onion + ".onion";
             push_log(LogKind::Status, "listening at " + onion + ".onion — share this with a peer");
         } else if (command == "/listen-local") {
@@ -164,12 +197,50 @@ void App::submit_line(const std::string& line) {
                 push_log(LogKind::Status, "listening locally on 127.0.0.1:" + std::to_string(port));
             }
         } else if (command == "/connect") {
-            std::string onion_address;
-            iss >> onion_address;
-            if (onion_address.empty()) {
-                push_log(LogKind::Error, "usage: /connect <onion-address>");
+            std::string target;
+            std::string flag;
+            iss >> target >> flag;
+            bool trust_new_key = (flag == "--trust-new-key");
+            if (target.empty()) {
+                push_log(LogKind::Error, "usage: /connect <onion-address|nickname> [--trust-new-key]");
             } else {
-                manager_.connect_via_tor(onion_address);
+                std::optional<core::ContactEntry> contact =
+                    vault_.has_value() ? vault_->find_by_nickname(target) : std::nullopt;
+
+                if (!contact.has_value()) {
+                    std::vector<std::string> before = manager_.connected_peers();
+                    manager_.connect_via_tor(target);
+                    if (vault_.has_value() && vault_->contacts_enabled()) {
+                        std::string new_fp = newly_connected_fingerprint(before, manager_.connected_peers());
+                        if (!new_fp.empty() && !vault_->find_by_fingerprint(new_fp).has_value()) {
+                            push_log(LogKind::Status, "tip: save this contact for next time with /addcontact rlc1:" +
+                                                          new_fp + ":" + target + " <nickname>");
+                        }
+                    }
+                } else {
+                    std::vector<std::string> before = manager_.connected_peers();
+                    manager_.connect_via_tor(contact->last_known_onion_address);
+                    std::string new_fp = newly_connected_fingerprint(before, manager_.connected_peers());
+
+                    if (new_fp.empty()) {
+                        push_log(LogKind::Error, "connected, but could not determine the peer's fingerprint");
+                    } else if (new_fp == contact->fingerprint) {
+                        push_log(LogKind::Status, "connected to " + target + " (verified against your saved contact)");
+                    } else if (trust_new_key) {
+                        push_log(LogKind::Error, "WARNING: '" + target +
+                                                     "' presented a different identity than saved — trusting it as "
+                                                     "requested (--trust-new-key)");
+                        vault_->add_contact(target, core::ContactCard{new_fp, contact->last_known_onion_address});
+                    } else {
+                        manager_.disconnect(new_fp);
+                        push_log(LogKind::Error, "WARNING: the identity presented by '" + target +
+                                                     "' does NOT match who you previously connected to under that "
+                                                     "name.");
+                        push_log(LogKind::Error, "This could mean they reinstalled, or someone else is at that "
+                                                 "address. Refusing to connect automatically.");
+                        push_log(LogKind::Error, "If you're sure, retry with: /connect " + target + " --trust-new-key");
+                    }
+                }
             }
         } else if (command == "/connect-local") {
             std::string host;
@@ -224,6 +295,70 @@ void App::submit_line(const std::string& line) {
                 file_send_callback_(path);
             } else {
                 push_log(LogKind::Error, "file sending is not available");
+            }
+        } else if (command == "/mycard") {
+            if (listen_onion_address_.empty()) {
+                push_log(LogKind::Error, "you need to /listen first (via Tor) before you have an address to share");
+            } else {
+                core::ContactCard card{own_fingerprint_, listen_onion_address_};
+                push_log(LogKind::Status, "your contact card (share this with a friend): " +
+                                              core::encode_contact_card(card));
+            }
+        } else if (command == "/enablecontacts") {
+            std::string consent;
+            iss >> consent;
+            if (!vault_.has_value()) {
+                push_log(LogKind::Error,
+                         "contacts require a persistent identity — restart and choose 'create a persistent identity'");
+            } else if (vault_->contacts_enabled()) {
+                push_log(LogKind::Status, "contacts persistence is already enabled");
+            } else if (consent == "agree") {
+                vault_->enable_contacts(*vault_password_);
+                push_log(LogKind::Status, "contacts persistence enabled");
+            } else {
+                push_log(LogKind::Status, "saving contacts stores an encrypted local address book on this device, "
+                                          "protected only by your password.");
+                push_log(LogKind::Status, "run /enablecontacts agree to confirm");
+            }
+        } else if (command == "/addcontact") {
+            std::string card_text;
+            std::string nickname;
+            std::string flag;
+            iss >> card_text >> nickname >> flag;
+            bool overwrite = (flag == "--overwrite");
+            if (card_text.empty() || nickname.empty()) {
+                push_log(LogKind::Error, "usage: /addcontact <card> <nickname> [--overwrite]");
+            } else if (!vault_.has_value()) {
+                push_log(LogKind::Error,
+                         "contacts require a persistent identity — restart and choose 'create a persistent identity'");
+            } else if (!vault_->contacts_enabled()) {
+                push_log(LogKind::Error, "contacts persistence isn't enabled yet — run /enablecontacts first");
+            } else {
+                core::ContactCard card = core::decode_contact_card(card_text);
+                auto existing = vault_->find_by_nickname(nickname);
+                if (existing.has_value() && existing->fingerprint != card.fingerprint && !overwrite) {
+                    push_log(LogKind::Error, "'" + nickname +
+                                                 "' previously referred to a different identity — retry with "
+                                                 "/addcontact " +
+                                                 card_text + " " + nickname + " --overwrite to confirm");
+                } else {
+                    vault_->add_contact(nickname, card);
+                    push_log(LogKind::Status, "saved contact '" + nickname + "'");
+                }
+            }
+        } else if (command == "/contacts") {
+            if (!vault_.has_value() || !vault_->contacts_enabled()) {
+                push_log(LogKind::Status, "no saved contacts (contacts persistence isn't enabled)");
+            } else {
+                const auto& contacts = vault_->contacts();
+                if (contacts.empty()) {
+                    push_log(LogKind::Status, "no saved contacts yet");
+                } else {
+                    push_log(LogKind::Status, "saved contacts (" + std::to_string(contacts.size()) + "):");
+                    for (const auto& c : contacts) {
+                        push_log(LogKind::Status, "  " + c.nickname + " (" + c.fingerprint.substr(0, 16) + ")");
+                    }
+                }
             }
         } else {
             push_log(LogKind::Error, "unknown command: " + command + " (try /help)");

@@ -51,17 +51,39 @@ public:
     SessionManager(const SessionManager&) = delete;
     SessionManager& operator=(const SessionManager&) = delete;
 
-    // Brings up our own ephemeral onion service via Tor's control port
-    // (Flags=DiscardPK — Tor never hands us the private key) and starts
+    // Brings up our own onion service via Tor's control port and starts
     // accepting connections on it. Returns the onion address (without the
     // ".onion" suffix) to share with a peer. Throws on any Tor/control
     // protocol failure. The Tor control connection is kept open for the
     // lifetime of this SessionManager: Tor removes an ephemeral onion
     // service automatically once the control connection that created it
     // closes, so that connection *is* the onion service's lifetime.
-    std::string start_listening_via_tor(std::uint16_t virtual_port = 9999, std::uint16_t local_port = 17000,
+    //
+    // saved_onion_key, when present (a blob previously returned via
+    // onion_private_key_blob() and persisted by the caller — see
+    // core::IdentityStore/core::LocalVault), reconstitutes that exact
+    // same onion address instead of minting a new one.
+    //
+    // persist_onion_key only matters when saved_onion_key is nullopt: it
+    // decides whether the *new* key Tor generates gets discarded
+    // (Flags=DiscardPK, Tor never even hands us the private key — the
+    // default, and exactly today's unchanged behavior for a plain
+    // ephemeral/throwaway listen) or returned to us via
+    // onion_private_key_blob() below so the caller can persist it for a
+    // stable address next time. A caller not using core::LocalVault at
+    // all should never pass true here — there would be no one to persist
+    // the key, and true purely widens what Tor hands back for no benefit.
+    std::string start_listening_via_tor(std::optional<std::vector<unsigned char>> saved_onion_key = std::nullopt,
+                                        bool persist_onion_key = false, std::uint16_t virtual_port = 9999,
+                                        std::uint16_t local_port = 17000,
                                         const std::string& control_host = "127.0.0.1",
                                         std::uint16_t control_port = 9051);
+
+    // Populated only after a start_listening_via_tor() call that itself
+    // generated a brand-new onion key with persist_onion_key = true —
+    // nullopt for a plain ephemeral listen, if a saved key was supplied
+    // instead, if listening locally, or before listening has started.
+    std::optional<std::vector<unsigned char>> onion_private_key_blob() const noexcept;
 
     // Test-mode: a plain local TCP listener, no Tor involved at all.
     void start_listening_locally(std::uint16_t port);
@@ -187,6 +209,7 @@ private:
     std::string downloads_dir_;
 
     std::optional<net::TorController> tor_controller_;
+    std::optional<std::vector<unsigned char>> onion_private_key_blob_;
 
     // The listener is a member (not moved into the thread function) so the
     // destructor can close it to unblock a pending accept() call — see

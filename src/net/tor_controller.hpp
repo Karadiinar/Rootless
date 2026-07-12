@@ -3,12 +3,24 @@
 #include "net/tcp_socket.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace rootless::net {
 
 struct OnionService {
     std::string service_id; // onion address without the ".onion" suffix
+
+    // Only populated when add_onion() was called with
+    // discard_private_key = false — Tor's own literal
+    // "ED25519-V3:<base64>" reply string, stored verbatim so it can be
+    // hex/base64-round-tripped back into add_onion_with_key() later
+    // without this class needing to understand its internal encoding.
+    // Never populated by the default (discard_private_key = true) path —
+    // see add_onion()'s own doc comment for why that's still the right
+    // default for a purely ephemeral listen.
+    std::optional<std::vector<unsigned char>> private_key_blob;
 };
 
 // Parsed result of a GETINFO status/bootstrap-phase query — see
@@ -47,10 +59,24 @@ public:
 
     void authenticate();
 
-    // Creates a fresh ephemeral Ed25519-v3 onion service key inside Tor's
-    // own memory (Flags=DiscardPK — Tor never even hands us the private
-    // key) that forwards virtual_port to 127.0.0.1:target_port.
-    OnionService add_onion(std::uint16_t virtual_port, std::uint16_t target_port);
+    // Creates a fresh ephemeral Ed25519-v3 onion service key that forwards
+    // virtual_port to 127.0.0.1:target_port. By default
+    // (discard_private_key = true, unchanged from before this parameter
+    // existed) this passes Flags=DiscardPK — Tor never even hands us the
+    // private key, appropriate for a purely ephemeral listen where no one
+    // needs this address to come back on a later run. Passing false omits
+    // that flag and instead captures the `PrivateKey=` line Tor returns in
+    // that case, populating OnionService::private_key_blob — used by
+    // core::IdentityStore/core::LocalVault to bring back the *same*
+    // .onion address on a later run (see add_onion_with_key() below).
+    OnionService add_onion(std::uint16_t virtual_port, std::uint16_t target_port, bool discard_private_key = true);
+
+    // Reconstitutes a previously created onion service from a key blob
+    // returned by an earlier add_onion(..., /*discard_private_key=*/false)
+    // call (persisted by the caller in between) — brings back the
+    // identical .onion address rather than minting a new one.
+    OnionService add_onion_with_key(const std::vector<unsigned char>& private_key_blob, std::uint16_t virtual_port,
+                                    std::uint16_t target_port);
 
     void del_onion(const std::string& service_id);
 

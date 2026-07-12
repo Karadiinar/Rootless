@@ -160,22 +160,62 @@ void TorController::authenticate() {
     expect_ok(auth_reply, "AUTHENTICATE");
 }
 
-OnionService TorController::add_onion(std::uint16_t virtual_port, std::uint16_t target_port) {
-    std::ostringstream cmd;
-    cmd << "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port=" << virtual_port << ",127.0.0.1:" << target_port;
-    send_command(socket_, cmd.str());
+namespace {
 
-    ControlReply reply = read_reply(socket_);
+// Shared by add_onion()/add_onion_with_key(): sends the given ADD_ONION
+// command line as-is (the caller has already decided NEW:ED25519-V3 vs. a
+// supplied key blob, and whether Flags=DiscardPK is present) and parses
+// ServiceID= (always present) and PrivateKey= (only present when Tor
+// wasn't told to discard it) out of the reply, using the same
+// substring-scan idiom already used elsewhere in this file for
+// PROGRESS=/SUMMARY=/COOKIEFILE=.
+OnionService send_add_onion(TcpSocket& socket, const std::string& command) {
+    send_command(socket, command);
+    ControlReply reply = read_reply(socket);
     expect_ok(reply, "ADD_ONION");
 
-    constexpr const char* kPrefix = "ServiceID=";
+    OnionService service;
+    bool have_service_id = false;
+    constexpr const char* kServiceIdPrefix = "ServiceID=";
+    constexpr const char* kPrivateKeyPrefix = "PrivateKey=";
     for (const auto& line : reply.lines) {
-        auto pos = line.find(kPrefix);
-        if (pos != std::string::npos) {
-            return OnionService{line.substr(pos + std::strlen(kPrefix))};
+        auto service_id_pos = line.find(kServiceIdPrefix);
+        if (service_id_pos != std::string::npos) {
+            service.service_id = line.substr(service_id_pos + std::strlen(kServiceIdPrefix));
+            have_service_id = true;
+            continue;
+        }
+        auto private_key_pos = line.find(kPrivateKeyPrefix);
+        if (private_key_pos != std::string::npos) {
+            std::string blob_str = line.substr(private_key_pos + std::strlen(kPrivateKeyPrefix));
+            service.private_key_blob = std::vector<unsigned char>(blob_str.begin(), blob_str.end());
         }
     }
-    throw std::runtime_error("ADD_ONION succeeded but returned no ServiceID");
+    if (!have_service_id) {
+        throw std::runtime_error("ADD_ONION succeeded but returned no ServiceID");
+    }
+    return service;
+}
+
+} // namespace
+
+OnionService TorController::add_onion(std::uint16_t virtual_port, std::uint16_t target_port,
+                                      bool discard_private_key) {
+    std::ostringstream cmd;
+    cmd << "ADD_ONION NEW:ED25519-V3 ";
+    if (discard_private_key) {
+        cmd << "Flags=DiscardPK ";
+    }
+    cmd << "Port=" << virtual_port << ",127.0.0.1:" << target_port;
+    return send_add_onion(socket_, cmd.str());
+}
+
+OnionService TorController::add_onion_with_key(const std::vector<unsigned char>& private_key_blob,
+                                               std::uint16_t virtual_port, std::uint16_t target_port) {
+    std::string blob_str(private_key_blob.begin(), private_key_blob.end());
+    std::ostringstream cmd;
+    cmd << "ADD_ONION " << blob_str << " Port=" << virtual_port << ",127.0.0.1:" << target_port;
+    return send_add_onion(socket_, cmd.str());
 }
 
 void TorController::del_onion(const std::string& service_id) {

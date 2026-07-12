@@ -43,6 +43,36 @@ networking code. Core commitments that every design decision must preserve:
   forced through `SecureBuffer`. See `core/file_transfer.hpp`'s doc comment
   for the same reasoning at the implementation level — don't read this bullet
   as license to relax RAM-only for anything else.
+  **Second, separate, deliberate exception: persistent identity, onion
+  address, and local contacts** (`core/local_vault.hpp` and friends). Opt-in
+  only — never the default, and re-offered as an explicit choice every
+  single run, never coerced. A user who picks "create a persistent
+  identity" gets their Ed25519 identity keypair and (once established)
+  their Tor onion-service private key encrypted at rest on their own
+  device, protected by a password (Argon2id via libsodium's
+  `crypto_pwhash` — zero new dependency). This exists to solve a real,
+  concrete gap: without it, two friends can never "add each other as a
+  contact" — every session mints a brand-new identity and onion address,
+  so both sides must manually re-share a fresh address out-of-band every
+  single time, forever. Contacts persistence (a local, encrypted address
+  book — nickname + a friend's identity public key + their last-known
+  onion address) is a **second, independently-gated opt-in on top of the
+  first** — a user can have a stable identity/address without ever
+  agreeing to a persisted social graph, and only sees the contacts-specific
+  consent prompt the first time they actually try to save one (see
+  `core/local_vault.hpp`'s `enable_contacts()`). This is honestly a bigger
+  departure from RAM-only than the file-transfer exception above: a
+  persisted contacts list is a durable social graph — exactly "who you
+  talk to," the category this project's whole anti-surveillance premise
+  treats as maximally sensitive. A seized device now reveals durable
+  relationships it didn't reveal before this feature exists for a user who
+  opted in. Worth stating plainly: today's ephemeral-identity-by-default
+  behavior is itself a soft anti-forensics property (no durable address to
+  correlate session-to-session); opting into persistence trades some of
+  that away for reachability, which is exactly why it stays opt-in rather
+  than becoming the default. Message content/history and all ratchet/
+  session state remain **completely unaffected** by any of this — still
+  absolutely RAM-only, no exception, ever.
 - **Cross-platform** — Windows, macOS, and Linux from one C++ codebase.
 - **Deliberately over-engineered crypto** — latency is a non-issue for text
   and tiny images, so the crypto layer is intentionally maximalist (hybrid
@@ -202,6 +232,35 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   rejected by decompression itself; a validly-compressed but
   wrong-content final chunk is caught by the whole-transfer hash check
   specifically (decompression alone wouldn't catch it).
+- `password_kdf_test` — same password+salt+params ⇒ identical key;
+  different password, or different salt, ⇒ a different key. Deliberately
+  uses libsodium's `MIN` Argon2id parameters, not the production
+  `MODERATE` ones — this test cares about derivation correctness, not real
+  security, and would otherwise pay the real, deliberately-expensive cost
+  on every test run.
+- `identity_store_test` — `create()` → `load()` round-trips to an
+  identical `Identity` (same fingerprint, same deterministic `sign()`
+  output for a fixed message); missing file throws `VaultFileNotFound`
+  specifically; wrong password, a few corrupted ciphertext bytes, and a
+  truncated file all throw (the same generic error, not a crash); an
+  unrecognized `format_version` throws its own distinctly-worded error;
+  `save_onion_key()` then a **fresh** `IdentityStore` instance recovers
+  the identical blob after `load()` — proves persistence survives across
+  separate instances, not just within one process's lifetime.
+- `contact_card_test` — encode/decode round trip; malformed text, a
+  wrong-version prefix, and empty fields are all rejected.
+- `contact_store_test` — add/list/lookup-by-nickname/lookup-by-fingerprint
+  round trip through save+reload via a fresh instance;
+  `add_or_update()` on an existing nickname overwrites rather than
+  duplicating; `update_last_known_address()` updates by fingerprint and
+  persists; wrong password rejected.
+- `tor_controller_persistent_onion_test` — same fake-control-port style as
+  `tor_controller_test`/`tor_controller_cookie_auth_test`/
+  `tor_controller_bootstrap_test`: `add_onion(..., discard_private_key=false)`
+  sends `ADD_ONION NEW:ED25519-V3 Port=...` *without* `Flags=DiscardPK` and
+  correctly parses a canned `PrivateKey=` reply line; `add_onion_with_key()`
+  sends exactly `ADD_ONION <blob> Port=...` and parses `ServiceID=` as
+  before.
 
 These `net/` tests run against fake local servers, not real Tor (not
 installed in most dev/CI environments). They — and the full REPL — were
@@ -398,6 +457,24 @@ invariant below.
   specialized image/video-aware codec as a new method ID) without
   redesigning `FileChunkEnvelope`.
 
+- **`password_kdf.hpp/.cpp`** — `derive_key_from_password()`/
+  `generate_password_salt()`, wrapping libsodium's `crypto_pwhash`
+  (Argon2id) to stretch a human password into a symmetric key for
+  `core/encrypted_local_store.hpp`. Kept in its own file, deliberately
+  separate from `kdf.hpp`'s `hkdf_sha256()` — different purpose (stretching
+  low-entropy input) and different security property (slow and
+  memory-hard by design) than HKDF (fast by design, assumes high-entropy
+  input), same "one file per concern" precedent as `padding.cpp` staying
+  separate from `double_ratchet.cpp`. Uses `crypto_pwhash_OPSLIMIT_MODERATE`/
+  `MEMLIMIT_MODERATE` by default (not `INTERACTIVE`) — this runs once per
+  vault unlock at process startup, not per-message, so it can affordably be
+  expensive, the same "latency is a non-issue" reasoning already used to
+  justify xz-extreme over a faster preset for file-transfer compression.
+  `ops_limit`/`mem_limit` are always explicit parameters, never implicit —
+  a persisted file's own cleartext header records exactly what it was
+  created under (see `encrypted_local_store.hpp`), so a future default
+  change here never breaks an already-encrypted file.
+
 ### Implemented — `src/net/`
 
 Transport primitives, no knowledge of message plaintext or ratchet state.
@@ -488,6 +565,20 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   signals), with `net::ChildProcess::terminate()` (below) as the forceful
   fallback only if that doesn't complete quickly.
 
+  **Also implemented: a persistent onion service key —
+  `add_onion(..., discard_private_key)`/`add_onion_with_key()`.**
+  `add_onion()` gained a `discard_private_key` parameter (default `true`,
+  byte-for-byte unchanged behavior at every pre-existing call site): passing
+  `false` omits `Flags=DiscardPK` and instead parses a `PrivateKey=` reply
+  line into the new `OnionService::private_key_blob` (same substring-scan
+  idiom as `ServiceID=`). A new `add_onion_with_key(blob, ...)` sends
+  `ADD_ONION <blob> Port=...` to reconstitute the *identical* address from a
+  previously-saved key instead of minting a new one. This is what makes a
+  persistent identity (see the RAM-only exception writeup above and
+  `core::IdentityStore`/`core::LocalVault` below) actually useful — a stable
+  identity keypair alone doesn't help if the onion address still changes
+  every run.
+
 - **`process.{hpp,cpp}`** — `ChildProcess`, a minimal cross-platform child
   process launcher (`posix_spawn` on POSIX, `CreateProcess` on Windows;
   opaque `std::intptr_t` handle, same reasoning as `TcpSocket` above for
@@ -533,9 +624,160 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
 
 - **`identity.{hpp,cpp}`** — `Identity`, an ephemeral Ed25519 keypair
   generated fresh via `crypto_sign_keypair`, secret key `SecureBuffer`-held.
-  No persistence, no recovery path by design. Also exposes `sign()`, used by
-  the handshake to prove ownership of ephemeral keys without ever exposing
-  the secret key outside this class.
+  No persistence, no recovery path by design — `Identity` itself stays
+  completely unaware that `core::IdentityStore` (below) exists at all.
+  Also exposes `sign()`, used by the handshake to prove ownership of
+  ephemeral keys without ever exposing the secret key outside this class.
+  Also has a `static Identity from_keypair(public_key, secret_key)`
+  factory, used only by `IdentityStore` to reconstruct a previously-saved
+  identity after decrypting it — the public key is passed in rather than
+  recomputed here so this factory stays a pure, no-I/O reconstruction;
+  `IdentityStore` is the one that (re)derives it from the secret key on
+  load, never trusting a separately-stored public key that could drift out
+  of sync with its secret key.
+
+- **`encrypted_local_store.{hpp,cpp}`** — the shared on-disk framing
+  behind every local, password-protected file this project has
+  (`identity_store.cpp`, `contact_store.cpp` below): one format, one
+  atomic-write/failure-handling discipline, so a security-sensitive bug
+  (e.g. a bad atomic-rename edge case) only ever needs fixing once. Layout:
+  a cleartext header (magic, format version, the Argon2id salt actually
+  used, its ops/mem limits, an AEAD nonce — none of this is secret) followed
+  by the encrypted blob (`crypto_aead_xchacha20poly1305_ietf`, a single
+  AEAD, deliberately *not* the message-cipher cascade `double_ratchet.cpp`
+  uses — that cascade defends against a future break in one primitive
+  across a long-lived, repeatedly network-observed conversation; neither
+  property holds for a local file decrypted once per unlock that never
+  leaves the disk, and the actual weak link here is password entropy, not
+  the AEAD, so a second independently-keyed cipher would add real
+  complexity against a threat that isn't the dominant risk). The cleartext
+  header fields are themselves bound as AEAD associated data — not because
+  they're secret, but so a stolen ciphertext can't be paired with a
+  *tampered* header (e.g. an attacker lowering `ops_limit`/`mem_limit` to
+  make a future brute-force attempt cheaper).
+
+  **Failure modes, deliberately narrow:** a missing file throws
+  `VaultFileNotFound` (not sensitive on its own — anyone with disk access
+  already knows this much via `std::filesystem::exists()`); an
+  unrecognized future `format_version` throws its own distinctly-worded
+  error (forward-compat information, not an oracle); **everything else —
+  wrong password or corrupted/tampered ciphertext — collapses into one
+  generic error**, since AEAD decryption failure can't distinguish those
+  two anyway, which is exactly the property AEAD is supposed to provide.
+
+  **Real bug, now fixed — read this before ever generating a salt outside
+  `create_encrypted_file()`:** the first version had `create_encrypted_file()`
+  generate its own internal salt but return only the derived key, while
+  callers (`IdentityStore::create()`, `ContactStore::create_empty()`)
+  separately generated *their own* salt believing it was the one in use.
+  Every later `rewrite_encrypted_file()` call (e.g. `save_onion_key()`,
+  `add_or_update()`) then recorded that wrong, never-actually-used salt into
+  the file header — decryption still worked immediately after creation
+  (the file's real header had the real salt), but broke on the very next
+  load after any rewrite, since the key derived from the *header's* salt no
+  longer matched the key actually used to encrypt. Caught by
+  `identity_store_test`'s create-then-load round trip, not by inspection.
+  The fix: `create_encrypted_file()` returns the salt it actually generated
+  (via a new `CreatedVaultFile{derived_key, salt}` return type) — callers
+  must use *that* salt, never generate their own.
+
+- **`identity_store.{hpp,cpp}`** — `IdentityStore`, persisting a
+  `core::Identity` (and, once established, the Tor onion-service private
+  key — see `net::TorController` above) to a single encrypted file via
+  `encrypted_local_store.hpp`. `create()` generates a keypair directly
+  (via `crypto_sign_keypair`, not through `Identity`'s own constructor) so
+  the raw material is available to persist without adding a secret-key
+  accessor to `Identity` — the resulting `Identity` is built via
+  `Identity::from_keypair()`, the same path `load()` uses. Encrypted
+  plaintext schema (built directly into a `SecureBuffer` via manual
+  offsets, deliberately **not** via `net::WireWriter` — a
+  `std::vector`-backed helper — since this plaintext contains the raw
+  64-byte Ed25519 secret key, which must never transit a plain, un-mlocked
+  heap allocation even momentarily): secret key, an optional onion-service
+  private-key blob (Tor's own literal `"ED25519-V3:<base64>"` string,
+  stored verbatim), and the user's own local nickname. Platform path is a
+  **data**, not cache, location — identity is precious and irreplaceable,
+  unlike `core::TorLifecycle`'s disposable Tor cache dir:
+  `$XDG_DATA_HOME/rootless/identity.dat` (Linux),
+  `~/Library/Application Support/Rootless/identity.dat` (macOS),
+  `%APPDATA%\Rootless\identity.dat` (Windows). `create()`/`create_empty()`
+  (below) both take explicit `ops_limit`/`mem_limit` overrides defaulting
+  to the production Argon2id parameters — the override exists purely so
+  tests can use libsodium's `MIN` constants instead and not pay the real,
+  deliberately-expensive cost on every test run, mirroring `Session`'s
+  `handshake_timeout_ms`/`FileSender`'s `chunk_size` test-speed-override
+  precedent.
+
+- **`contact_card.{hpp,cpp}`** — `ContactCard`/`encode_contact_card()`/
+  `decode_contact_card()`. What two friends actually exchange, once,
+  through any existing out-of-band channel (voice call, another messaging
+  app, in person) to be able to reconnect later — deliberately **not**
+  resolved over the mesh: asking other peers "who is Alice?" has zero
+  Sybil resistance (CLAUDE.md's own "Future: self-distribution and trust
+  bootstrapping" section already makes this exact argument for a different
+  problem — a malicious peer can simply lie), so nickname resolution stays
+  100% local. Card format: `"rlc1:<fingerprint-hex>:<onion-address>"` —
+  plain delimited text, trivially copy/paste/read-aloud/QR-payload-ready,
+  versioned prefix. `fingerprint` is exactly `Session::peer_fingerprint()`'s
+  own hex format — no separate raw-key encoding needed.
+
+- **`contact_store.{hpp,cpp}`** — `ContactStore`, a persisted, encrypted,
+  local-only address book: `{nickname, fingerprint, last_known_onion_address}`
+  per entry. Encrypted the same way as the identity file, **but kept as a
+  genuinely separate file**, not merged into the identity blob — the
+  identity+onion-key bundle is written rarely and is irreplaceable, while
+  this file gets rewritten on every `add_or_update()`; merging them would
+  multiply the exposure window for an atomic-write bug against the one
+  truly irreplaceable asset. Serialization here goes through
+  `net::WireWriter`/`WireReader` (a plain `std::vector`) rather than
+  `identity_store.cpp`'s manual `SecureBuffer`-only approach — a
+  deliberate, acknowledged gap: nicknames/fingerprints/onion addresses are
+  far less sensitive than a private key (a fingerprint is already meant to
+  be shown on screen; an onion address is already shared out-of-band), so
+  reusing the existing wire-format helper is the pragmatic choice here
+  specifically. The finished buffer is copied into a `SecureBuffer` and the
+  intermediate vector wiped immediately, rather than left to linger.
+
+- **`local_vault.{hpp,cpp}`** — `LocalVault`, tying `IdentityStore` and
+  `ContactStore` behind one password/one unlock step, so both frontends see
+  a single "unlock my vault" action rather than two separate password
+  prompts, despite them being two deliberately separate files on disk (see
+  `contact_store.hpp`'s own doc comment above for why).
+
+  **Identity persistence and contacts persistence are two separate
+  opt-ins, not one combined gate — refined mid-implementation after
+  clarifying this with the user.** `create()` only ever creates the
+  identity file; it never touches contacts at all. Choosing "create a
+  persistent identity" from a frontend's menu *is* the consent for that
+  alone. Contacts persistence is a **second, independently-gated opt-in**:
+  `contacts_enabled()` is false until either `enable_contacts(password)` is
+  explicitly called (after the frontend gets explicit, typed user consent —
+  this class has no UI capability of its own to ask that question) or a
+  contacts file already existed from a previous run's opt-in.
+  `add_contact()` throws if called before `contacts_enabled()` is true,
+  forcing every frontend through the consent flow rather than allowing it
+  to be skipped accidentally. `load()` mirrors this: if a contacts file
+  already exists it's loaded and `contacts_enabled()` becomes true, but a
+  *missing* one is deliberately **not** auto-created — a returning user who
+  never opted into contacts must not be silently opted in just because they
+  unlocked their identity again.
+
+  `take_identity()` moves the `Identity` out of the vault exactly once
+  (needed because `SessionManager`'s constructor takes ownership of an
+  `Identity` by value, and `Identity` has no copy constructor — its
+  `SecureBuffer` secret key is move-only, deliberately); every other
+  `LocalVault` method never touches the moved-from `Identity` afterward, so
+  this is safe as long as `identity()`/`take_identity()` are never called
+  again after that point in a given vault's lifetime.
+
+- **`password_input.{hpp,cpp}`** — `read_password()`, reading one line from
+  stdin with terminal echo disabled (POSIX `termios`/Windows console mode —
+  opaque platform handling in the `.cpp`, same spirit as `net::TcpSocket`/
+  `net::ChildProcess` keeping platform headers out of the rest of the
+  codebase), for password entry in the plain-text REPL specifically — the
+  TUI doesn't need this at all, since FTXUI's `InputOption{.password =
+  true}` already handles input masking declaratively for its own onboarding
+  screen (see `src/tui/identity_setup_screen.{hpp,cpp}` below).
 
 - **`session.{hpp,cpp}`** — `Session`, one encrypted connection to one
   peer: the wire-framing and handshake-over-the-wire glue that `crypto/`
@@ -628,6 +870,32 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   lazily on first received file, not eagerly in the constructor) that a
   future GUI/TUI frontend can point at a real platform Downloads folder
   without touching `core/` at all.
+
+  **Persistent onion address (implemented) —
+  `start_listening_via_tor()`'s `saved_onion_key`/`persist_onion_key`
+  parameters.** `saved_onion_key`, when present (a blob previously
+  returned via the new `onion_private_key_blob()` accessor and persisted
+  by the caller — see `core::IdentityStore`/`core::LocalVault` above),
+  reconstitutes that exact same onion address via
+  `TorController::add_onion_with_key()` instead of minting a new one.
+  `persist_onion_key` only matters when `saved_onion_key` is `nullopt`: it
+  decides whether the *new* key Tor generates gets discarded
+  (`Flags=DiscardPK` — the default, and exactly the unchanged behavior for
+  a plain ephemeral/throwaway listen) or returned via
+  `onion_private_key_blob()` so the caller can persist it for a stable
+  address next time. A caller not using `core::LocalVault` at all should
+  never pass `persist_onion_key = true` — there would be no one to persist
+  the key, and `true` purely widens what Tor hands back for no benefit.
+
+  **TOFU pinning (implemented, frontend-side, not here) — worth knowing
+  where the boundary is.** `SessionManager` itself stays completely
+  agnostic of `core::LocalVault`/contacts — the lookup-by-nickname and the
+  gating decision on a fingerprint mismatch both live in the frontend
+  (`src/main.cpp`/`src/tui/`), which are the only places that already own
+  both a `SessionManager` and (now, optionally) a `LocalVault`. This
+  mirrors this file's own module-boundary discipline (`core/` glue vs. a
+  frontend's own concerns) — see the `src/main.cpp`/`src/tui/` sections
+  below for the actual three-case behavior.
 
   **File transfer (implemented) — `send_file()`, `core/file_transfer.hpp`,
   and `run_reader_loop()`'s dispatch.** `send_file()` mirrors `send_text()`'s
@@ -969,6 +1237,59 @@ their own network operation, so no extra threading is needed in the REPL
 specifically (contrast `src/tui/`'s main menu below, which can't afford to
 block the render loop the same way).
 
+**Persistent identity and contacts (implemented) —
+`setup_identity()`.** Runs once at startup, before `SessionManager` is
+even constructed (its constructor needs an `Identity` immediately): if
+`core::LocalVault::exists()`, offers "(1) unlock it (2) throwaway
+identity for this run only"; otherwise offers "(1) create a persistent
+identity (2) throwaway" — **never coerces a returning user into
+unlocking**, a throwaway identity (today's original, unmodified
+`Identity()` path) is always available as an explicit alternative, every
+run. Password entry uses the new `core::read_password()` (echo disabled
+via termios). Creating asks for an optional local nickname and a
+password with confirmation; unlocking retries up to 3 times before
+falling back to a throwaway identity rather than looping forever.
+
+New commands, all requiring `setup.vault` to have a value except
+`/mycard`'s error path: `/mycard` (prints
+`encode_contact_card({my_fingerprint, current_onion_address})` — needs
+`/listen` first, since a contact card needs a real onion address, not a
+`/listen-local` test address); `/addcontact <card> <nickname>` (decodes
+the card, lazily prompts — the first time only — for explicit typed
+`'agree'` consent before ever calling `enable_contacts()`, since that's a
+separate opt-in from identity persistence itself — see the RAM-only
+exception writeup earlier in this file; if the nickname already refers
+to a *different* fingerprint, asks for a separate `'agree'` to
+overwrite); `/contacts` (lists saved entries).
+
+**`/connect <target>` now checks saved contacts first — the actual TOFU
+pinning logic.** If `target` resolves to a saved nickname:
+`connect_via_tor()`s the *stored* `last_known_onion_address`, then
+diffs `connected_peers()` before/after (`connect_via_tor()` itself is
+`void` — this diff, via the new `newly_connected_fingerprint()` helper,
+is the only way to learn which peer just joined) against the saved
+`fingerprint`. Match → prints a "verified against your saved contact"
+line and **suppresses the routine safety-number nudge** for that one
+connect via a `suppress_next_safety_reminder` atomic flag consumed inside
+`set_status_callback()`'s lambda (string-matching `"connected to "`/
+`"compare safety numbers"`, the same idiom `src/tui/`'s `push_status()`
+already uses for its own coloring) — re-verifying a safety number every
+time would defeat the point of having pinned it already;
+`/safetynumber` stays available on demand. Mismatch → **refuses to stay
+connected**: immediately `disconnect()`s the new fingerprint, prints a
+loud, specific warning, and requires an explicit `/connect <nickname>
+--trust-new-key` retry to proceed — a deliberate departure from this
+project's own "nudge every time, never gate" rule for safety numbers,
+justified because that rule explicitly existed *because* there was no
+persistent state to pin a decision to (see the handshake section
+earlier in this file); this feature is precisely what removes that
+condition, so continuing to only nudge here would be a regression
+relative to what persistence now makes possible. No saved contact at
+all (raw address, or an unrecognized inbound connection) is **completely
+unchanged** from before this feature — the existing nudge fires exactly
+as it always has, plus a one-line tip offering the exact `/addcontact`
+command to save it for next time.
+
 Keep the module boundaries as sketched throughout this section
 (`crypto/` = pure cryptographic primitives with no networking or I/O;
 `net/` = transport, no knowledge of message plaintext or ratchet state;
@@ -1094,6 +1415,68 @@ the REPL's `/tor start` (see `src/main.cpp` above), which can get away with
 blocking its single input-loop thread the same way `/connect`/`/listen`
 already do.
 
+**Persistent identity setup (implemented) — `src/tui/identity_setup_screen.{hpp,cpp}`,
+a real FTXUI screen, not a plain-terminal pre-flight step.** `SessionManager`'s
+constructor needs an `Identity` immediately, but FTXUI's screen is
+event-driven — so `IdentitySetupScreen` runs as its **own small,
+self-contained FTXUI component tree with its own `ScreenInteractive`**,
+started and fully exited *before* `SessionManager`/`App`/the main
+`ScreenInteractive` are ever constructed (`src/tui/main.cpp`'s `main()`
+runs this as an explicit first phase in a nested scope). Mirrors
+`build_host_setup()`'s established step-machine pattern exactly: a top
+menu (unlock vs. throwaway, or create vs. throwaway, depending on
+`core::LocalVault::exists()`), an unlock screen (one masked
+`InputOption{.password = true}` field, up to 3 attempts before falling
+back to throwaway), and a create screen (a 3-step nested
+`Container::Tab` — nickname, password, confirm — mirroring
+`build_client_setup()`'s own nested-`Container::Tab` precedent for its
+Tor/local address fields). On success, calls its own `exit_callback_`
+(wired to that first `ScreenInteractive`'s `Exit()`), returns an
+`IdentitySetupOutcome{vault, password}` via `take_outcome()`, and
+`main()` proceeds to build `Identity`/`SessionManager`/`App` and start
+the real, second `ScreenInteractive::Fullscreen()` — verified by hand to
+hand off cleanly with no visual artifacts between the two loops.
+
+**Masked password fields necessarily hold a plain `std::string`
+momentarily — an acknowledged, immediately-wiped exception to
+`SecureBuffer` discipline.** FTXUI's `Input` component only binds to a
+`std::string*` (its own API, not something this project can change
+without patching FTXUI); `secure_buffer_from_plain_string()` copies the
+typed content into a real `SecureBuffer` and `sodium_memzero()`s +
+clears the original `std::string` the instant it's submitted, the same
+"small, explicitly-acknowledged gap" spirit as `contact_store.cpp`'s own
+serialization comment.
+
+`App` gained two new constructor references — `std::optional<core::LocalVault>&`
+and `std::optional<crypto::SecureBuffer>&`, both owned by `main.cpp` (constructed
+by the identity-setup phase before `App` exists) — a deliberate **departure**
+from the `TorLifecycle`/file-send callback-indirection pattern above, not an
+inconsistency: `LocalVault`'s own operations (`find_by_nickname()`,
+`add_contact()`, `contacts()`, `enable_contacts()`) are fast, synchronous,
+local-file calls, comparable in cost to `SessionManager::connected_peers()`,
+not to a multi-second Tor bootstrap or a multi-chunk file transfer — `App`
+calling them directly on the UI thread, the same way it already calls
+`manager_` directly, is the right level of indirection here; routing every
+contacts operation through a callback would just be ceremony.
+
+**Contacts commands and TOFU pinning — same behavior as `src/main.cpp`
+above, adapted to the TUI's one-shot-command model.** The REPL can do a
+blocking `prompt_line("type 'agree'...")` mid-command since it's a simple
+sequential loop; `submit_line()` has no equivalent "wait for a follow-up
+line" concept — every input is a self-contained submit. So every
+REPL-side interactive confirmation becomes an explicit, typed command
+argument here instead: `/enablecontacts` (no arg) shows the consent
+warning and instructs `run /enablecontacts agree to confirm`;
+`/enablecontacts agree` actually enables it. `/addcontact <card>
+<nickname>` refuses with a hint to run `/enablecontacts` first if
+contacts aren't enabled yet, and refuses a nickname-fingerprint conflict
+unless resubmitted with an explicit `--overwrite` flag. `/connect
+<nickname>` mismatch requires `--trust-new-key` to override, identical
+in spirit to the REPL. `/mycard` uses a new `listen_onion_address_`
+member (bare address, no `.onion` suffix, set only by the real-Tor
+`/listen` path — `/listen-local`'s test addresses have no meaningful
+contact card to share).
+
 **Main menu (implemented) — client mode / host a room / exit.** The app
 no longer drops straight into the chat screen: it opens on a main menu
 (an ASCII art banner — a single swappable string constant, `kBanner` — over
@@ -1161,6 +1544,57 @@ re-verified by hand.
 real-Tor hand-verification pass** (see the `core::TorLifecycle`
 re-verification note under `src/net/`/`src/core/` above) — the
 pseudo-terminal exercise above predates this feature.
+
+**Persistent identity setup and contacts, verified over real
+pseudo-terminals** (using `pyte`, a proper terminal emulator, after an
+initial attempt with naive regex-based ANSI stripping produced false
+negatives — not real bugs, just an unreliable test harness): the full
+create flow (nickname → masked password → masked confirm) renders and
+submits correctly and hands off cleanly into the main app's second
+`ScreenInteractive`; the identity fingerprint shown in the status bar is
+byte-for-byte identical across a fresh `create` and a subsequent
+`unlock` of the same vault, in two entirely separate process runs;
+`/enablecontacts` (no arg) shows the consent warning without enabling
+anything, `/enablecontacts agree` enables it, `/addcontact` then
+`/contacts` round-trip correctly.
+
+**The persistent *onion address* round-trip was also confirmed against
+real Tor at the REPL level, independent of the TUI test above**: two
+fully separate `rootless` process launches against the same identity
+file/password produced not just the same fingerprint but the exact same
+`.onion` address both times — direct proof `add_onion_with_key()`
+actually reconstitutes the same service rather than minting a new one.
+
+**What was NOT successfully verified this session, and why — a real
+finding, not a gap to quietly paper over.** The full two-peer scenario
+(alice `/addcontact`s bob's real card, `/connect bob` by nickname, TOFU
+match/mismatch, a later reconnect after both restart) could not be
+completed: every attempt to reach a live onion service's rendezvous point
+timed out (`SOCKS5 CONNECT failed with error code 4`/curl's "cannot
+complete SOCKS5 connection"), even after minutes of retries and generous
+bootstrap/publication waits, and even with a fully-fresh
+`TorLifecycle`-launched Tor instance (bootstrapped to 100%, confirmed
+working for ordinary clearnet-over-Tor traffic — `check.torproject.org`
+succeeded through the same instance). To isolate the cause, a
+Rootless-independent test was run: two entirely separate raw Tor daemons
+(different ports, different data directories, no Rootless code involved
+at all) hosting and reaching a plain HTTP-over-onion-service test — both
+a same-daemon and a genuinely separate-daemon client attempt **failed
+identically**, ruling out "one Tor process can't rendezvous with its own
+onion service" as the explanation. This points to a network-level
+restriction on onion-service rendezvous specifically (as opposed to
+ordinary 3-hop exit-node circuits, which worked fine) in this particular
+sandboxed dev environment, not a defect in this session's code — the
+same class of gap this file already documents elsewhere (`TcpSocket`'s
+own test suite runs against fake local servers, not real Tor, for exactly
+this kind of environment-availability reason). **The TOFU-mismatch gate,
+the `--trust-new-key`/`--overwrite` overrides, and the actual live
+nickname-based reconnect after a restart remain unverified against real
+Tor and need re-checking in an environment where onion-service
+reachability actually works** — re-verify by hand after any change to
+`identity_setup_screen.cpp` or the TOFU logic in `App::submit_line()`'s/
+`src/main.cpp`'s `/connect` branches, the same discipline already applied
+to every other `net/`-level protocol change in this file.
 
 ## Future: self-distribution and trust bootstrapping (concept, not implemented)
 

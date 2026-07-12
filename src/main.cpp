@@ -1,13 +1,20 @@
+#include "core/contact_card.hpp"
 #include "core/identity.hpp"
+#include "core/local_vault.hpp"
+#include "core/password_input.hpp"
 #include "core/session_manager.hpp"
 #include "core/tor_lifecycle.hpp"
 
 #include <sodium.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -20,16 +27,32 @@ void print_line(const std::string& text) {
     std::cout << text << std::endl;
 }
 
+// Prints prompt with no trailing newline (the user's response goes on
+// the same line) and reads one line of plain (non-secret) input.
+std::string prompt_line(const std::string& prompt) {
+    std::cout << prompt << std::flush;
+    std::string line;
+    std::getline(std::cin, line);
+    return line;
+}
+
+bool passwords_match(const rootless::crypto::SecureBuffer& a, const rootless::crypto::SecureBuffer& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
 void print_help() {
     print_line("Commands:\n"
                "  /listen                    bring up a real onion service and accept connections (needs Tor running)\n"
                "  /listen-local <port>       listen on plain loopback TCP instead (no Tor, for local testing)\n"
-               "  /connect <onion-address>   connect to a peer's onion service through Tor's SOCKS proxy\n"
+               "  /connect <address|nick> [--trust-new-key]  connect via onion address or a saved contact's nickname\n"
                "  /connect-local <host> <port>  connect over plain loopback TCP instead (no Tor)\n"
                "  /who                       list currently connected peers\n"
                "  /disconnect <peer|all>     close one connection (by fingerprint prefix) or all of them\n"
                "  /safetynumber <peer>       show the safety number for one peer (by fingerprint prefix)\n"
                "  /sendfile <path>           compress, encrypt, and send a file to every connected peer\n"
+               "  /mycard                    print your contact card (needs /listen first)\n"
+               "  /addcontact <card> <nick>  save a friend's contact card under a local nickname\n"
+               "  /contacts                  list saved contacts\n"
                "  /tor [status|start]        detect a running Tor, or locate+launch one if none is found\n"
                "  /help                      show this message\n"
                "  /quit                      exit\n"
@@ -48,6 +71,85 @@ std::string describe_tor_availability(rootless::core::TorAvailability availabili
     return "unknown";
 }
 
+struct IdentitySetup {
+    std::optional<rootless::core::LocalVault> vault;
+    // Kept alive for the whole run only when vault is set — needed again
+    // later for enable_contacts(), which re-derives nothing and re-asks
+    // nothing, matching how an unlocked password manager keeps its master
+    // key around for the session rather than re-prompting on every use.
+    std::optional<rootless::crypto::SecureBuffer> password;
+};
+
+// Interactive first-run/unlock flow. Never coerces a returning user into
+// unlocking — a throwaway identity (today's original, unmodified
+// behavior) is always offered as an explicit alternative, every run.
+IdentitySetup setup_identity() {
+    using namespace rootless::core;
+    using namespace rootless::crypto;
+
+    if (LocalVault::exists()) {
+        print_line("A saved identity was found.");
+        print_line("  1) Unlock it");
+        print_line("  2) Use a throwaway identity for this run only");
+        std::string choice = prompt_line("Choice [1/2]: ");
+        if (choice != "1") {
+            return IdentitySetup{};
+        }
+
+        constexpr int kMaxAttempts = 3;
+        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            SecureBuffer password = read_password("password: ");
+            try {
+                LocalVault vault = LocalVault::load(password);
+                IdentitySetup setup;
+                setup.vault.emplace(std::move(vault));
+                setup.password.emplace(std::move(password));
+                return setup;
+            } catch (const std::exception& e) {
+                print_line(std::string("* ") + e.what());
+            }
+        }
+        print_line("* too many failed attempts — using a throwaway identity for this run instead");
+        return IdentitySetup{};
+    }
+
+    print_line("No saved identity found.");
+    print_line("  1) Create a persistent identity (stable address across restarts, encrypted on this device)");
+    print_line("  2) Use a throwaway identity for this run only");
+    std::string choice = prompt_line("Choice [1/2]: ");
+    if (choice != "1") {
+        return IdentitySetup{};
+    }
+
+    std::string nickname = prompt_line("Local nickname (just for your own reference, never shared): ");
+    SecureBuffer password = read_password("Choose a password: ");
+    SecureBuffer confirm = read_password("Confirm password: ");
+    if (!passwords_match(password, confirm)) {
+        print_line("* passwords didn't match — using a throwaway identity for this run instead");
+        return IdentitySetup{};
+    }
+
+    IdentitySetup setup;
+    setup.vault.emplace(LocalVault::create(password, nickname));
+    setup.password.emplace(std::move(password));
+    return setup;
+}
+
+// Diffs connected_peers() before/after a connect attempt to learn which
+// fingerprint just joined — SessionManager::connect_via_tor() itself is
+// void (throws on failure), so this is the only way a caller learns which
+// peer it actually just connected to, needed for TOFU-pinning comparisons
+// below.
+std::string newly_connected_fingerprint(const std::vector<std::string>& before,
+                                        const std::vector<std::string>& after) {
+    for (const auto& fp : after) {
+        if (std::find(before.begin(), before.end(), fp) == before.end()) {
+            return fp;
+        }
+    }
+    return "";
+}
+
 } // namespace
 
 int main() {
@@ -56,15 +158,37 @@ int main() {
         return 1;
     }
 
-    rootless::core::Identity identity;
+    IdentitySetup setup = setup_identity();
+
+    rootless::core::Identity identity = setup.vault.has_value() ? setup.vault->take_identity() : rootless::core::Identity();
     std::string my_fingerprint = identity.fingerprint();
     rootless::core::SessionManager manager(std::move(identity));
     rootless::core::TorLifecycle tor_lifecycle;
 
+    std::string current_onion_address; // set by /listen; used by /mycard
+    // Consumed by the status callback below to suppress the routine
+    // "connected to .../compare safety numbers" nudge exactly once, right
+    // after a nickname-based /connect whose fingerprint was already
+    // verified against a saved contact — re-verifying every time would
+    // defeat the point of pinning. First-contact connects (no saved
+    // expectation) are completely unaffected, see /connect's own logic.
+    std::atomic<bool> suppress_next_safety_reminder{false};
+
     manager.set_message_callback([](const std::string& peer_fingerprint, const std::string& text) {
         print_line("< [" + peer_fingerprint.substr(0, 12) + "] " + text);
     });
-    manager.set_status_callback([](const std::string& text) { print_line("* " + text); });
+    manager.set_status_callback([&suppress_next_safety_reminder](const std::string& text) {
+        if (suppress_next_safety_reminder) {
+            if (text.rfind("connected to ", 0) == 0) {
+                return; // eat this line, more will follow for the same connect
+            }
+            if (text.find("compare safety numbers") != std::string::npos) {
+                suppress_next_safety_reminder = false; // last line of the pair — done suppressing
+                return;
+            }
+        }
+        print_line("* " + text);
+    });
     manager.set_file_received_callback([](const std::string& peer_fingerprint, const std::string& display_filename,
                                            const std::string& save_path, std::uint64_t total_bytes) {
         print_line("* received '" + display_filename + "' (" + std::to_string(total_bytes) + " bytes) from " +
@@ -80,7 +204,11 @@ int main() {
     tor_lifecycle.set_status_callback([](const std::string& text) { print_line("* " + text); });
 
     print_line("Rootless — your identity fingerprint: " + my_fingerprint);
-    print_line("(this identity exists only in RAM and will vanish when this process exits)");
+    if (setup.vault.has_value()) {
+        print_line("(persistent identity — unlocking with the same password brings this back next time)");
+    } else {
+        print_line("(this identity exists only in RAM and will vanish when this process exits)");
+    }
     print_help();
 
     std::string line;
@@ -100,7 +228,14 @@ int main() {
                 } else if (command == "/help") {
                     print_help();
                 } else if (command == "/listen") {
-                    std::string onion = manager.start_listening_via_tor();
+                    std::optional<std::vector<unsigned char>> saved_key =
+                        setup.vault.has_value() ? setup.vault->onion_private_key_blob() : std::nullopt;
+                    bool persist = setup.vault.has_value();
+                    std::string onion = manager.start_listening_via_tor(saved_key, persist);
+                    current_onion_address = onion;
+                    if (persist && !saved_key.has_value() && manager.onion_private_key_blob().has_value()) {
+                        setup.vault->save_onion_key(*manager.onion_private_key_blob());
+                    }
                     print_line("* listening at " + onion + ".onion — share this with a peer");
                 } else if (command == "/listen-local") {
                     std::uint16_t port = 0;
@@ -112,12 +247,56 @@ int main() {
                         print_line("* listening locally on 127.0.0.1:" + std::to_string(port));
                     }
                 } else if (command == "/connect") {
-                    std::string onion_address;
-                    iss >> onion_address;
-                    if (onion_address.empty()) {
-                        print_line("* usage: /connect <onion-address>");
+                    std::string target;
+                    std::string flag;
+                    iss >> target >> flag;
+                    bool trust_new_key = (flag == "--trust-new-key");
+                    if (target.empty()) {
+                        print_line("* usage: /connect <onion-address|nickname> [--trust-new-key]");
                     } else {
-                        manager.connect_via_tor(onion_address);
+                        std::optional<rootless::core::ContactEntry> contact =
+                            setup.vault.has_value() ? setup.vault->find_by_nickname(target) : std::nullopt;
+
+                        if (!contact.has_value()) {
+                            std::vector<std::string> before = manager.connected_peers();
+                            manager.connect_via_tor(target);
+                            if (setup.vault.has_value() && setup.vault->contacts_enabled()) {
+                                std::string new_fp = newly_connected_fingerprint(before, manager.connected_peers());
+                                if (!new_fp.empty() && !setup.vault->find_by_fingerprint(new_fp).has_value()) {
+                                    print_line("* tip: save this contact for next time with /addcontact rlc1:" + new_fp +
+                                              ":" + target + " <nickname>");
+                                }
+                            }
+                        } else {
+                            std::vector<std::string> before = manager.connected_peers();
+                            suppress_next_safety_reminder = true;
+                            manager.connect_via_tor(contact->last_known_onion_address);
+                            std::string new_fp = newly_connected_fingerprint(before, manager.connected_peers());
+
+                            if (new_fp.empty()) {
+                                suppress_next_safety_reminder = false;
+                                print_line("* connected, but could not determine the peer's fingerprint");
+                            } else if (new_fp == contact->fingerprint) {
+                                print_line("* connected to " + target + " (verified against your saved contact)");
+                            } else {
+                                suppress_next_safety_reminder = false;
+                                if (trust_new_key) {
+                                    print_line("* WARNING: '" + target +
+                                              "' presented a different identity than saved — trusting it as "
+                                              "requested (--trust-new-key)");
+                                    setup.vault->add_contact(
+                                        target, rootless::core::ContactCard{new_fp, contact->last_known_onion_address});
+                                } else {
+                                    manager.disconnect(new_fp);
+                                    print_line("* WARNING: the identity presented by '" + target +
+                                              "' does NOT match who you previously connected to under that name.");
+                                    print_line(
+                                        "* This could mean they reinstalled, or someone else is at that address. "
+                                        "Refusing to connect automatically.");
+                                    print_line("* If you're sure, retry with: /connect " + target + " --trust-new-key");
+                                }
+                            }
+                        }
                     }
                 } else if (command == "/connect-local") {
                     std::string host;
@@ -164,6 +343,71 @@ int main() {
                     } else {
                         manager.send_file(path);
                         print_line("* sent file: " + path);
+                    }
+                } else if (command == "/mycard") {
+                    if (current_onion_address.empty()) {
+                        print_line("* you need to /listen first (via Tor) before you have an address to share");
+                    } else {
+                        rootless::core::ContactCard card{my_fingerprint, current_onion_address};
+                        print_line("* your contact card (share this with a friend): " +
+                                  rootless::core::encode_contact_card(card));
+                    }
+                } else if (command == "/addcontact") {
+                    std::string card_text;
+                    std::string nickname;
+                    iss >> card_text >> nickname;
+                    if (card_text.empty() || nickname.empty()) {
+                        print_line("* usage: /addcontact <card> <nickname>");
+                    } else if (!setup.vault.has_value()) {
+                        print_line("* contacts require a persistent identity — restart and choose 'create a "
+                                  "persistent identity' to use this");
+                    } else {
+                        rootless::core::ContactCard card = rootless::core::decode_contact_card(card_text);
+                        bool proceed = true;
+
+                        if (!setup.vault->contacts_enabled()) {
+                            print_line("* saving contacts stores an encrypted local address book on this device, "
+                                      "protected only by your password.");
+                            std::string consent = prompt_line("* type 'agree' to enable this: ");
+                            if (consent == "agree") {
+                                setup.vault->enable_contacts(*setup.password);
+                            } else {
+                                print_line("* contacts persistence not enabled; /addcontact cancelled");
+                                proceed = false;
+                            }
+                        }
+
+                        if (proceed) {
+                            auto existing = setup.vault->find_by_nickname(nickname);
+                            if (existing.has_value() && existing->fingerprint != card.fingerprint) {
+                                std::string confirm = prompt_line(
+                                    "* warning: '" + nickname +
+                                    "' previously referred to a different identity. Type 'agree' to overwrite: ");
+                                proceed = (confirm == "agree");
+                                if (!proceed) {
+                                    print_line("* /addcontact cancelled");
+                                }
+                            }
+                        }
+
+                        if (proceed) {
+                            setup.vault->add_contact(nickname, card);
+                            print_line("* saved contact '" + nickname + "'");
+                        }
+                    }
+                } else if (command == "/contacts") {
+                    if (!setup.vault.has_value() || !setup.vault->contacts_enabled()) {
+                        print_line("* no saved contacts (contacts persistence isn't enabled)");
+                    } else {
+                        const auto& contacts = setup.vault->contacts();
+                        if (contacts.empty()) {
+                            print_line("* no saved contacts yet");
+                        } else {
+                            print_line("* saved contacts (" + std::to_string(contacts.size()) + "):");
+                            for (const auto& c : contacts) {
+                                print_line("*   " + c.nickname + " (" + c.fingerprint.substr(0, 16) + ")");
+                            }
+                        }
                     }
                 } else if (command == "/tor") {
                     std::string sub;

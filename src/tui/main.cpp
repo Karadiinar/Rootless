@@ -1,4 +1,5 @@
 #include "tui/app.hpp"
+#include "tui/identity_setup_screen.hpp"
 
 #include "core/identity.hpp"
 #include "core/session_manager.hpp"
@@ -27,12 +28,27 @@ int main() {
         return 1;
     }
 
-    rootless::core::Identity identity;
+    // Phase 1: decide the identity for this run (persistent create/unlock,
+    // or throwaway) via its own small, self-contained FTXUI loop — this
+    // has to happen and fully exit *before* SessionManager can even be
+    // constructed, since its constructor needs an Identity immediately.
+    // See identity_setup_screen.hpp's own doc comment for the full
+    // reasoning.
+    rootless::tui::IdentitySetupScreen identity_setup_screen;
+    {
+        auto identity_screen = ftxui::ScreenInteractive::Fullscreen();
+        identity_setup_screen.set_exit_callback([&identity_screen] { identity_screen.Exit(); });
+        identity_screen.Loop(identity_setup_screen.component());
+    }
+    rootless::tui::IdentitySetupOutcome identity_outcome = identity_setup_screen.take_outcome();
+
+    rootless::core::Identity identity =
+        identity_outcome.vault.has_value() ? identity_outcome.vault->take_identity() : rootless::core::Identity();
     std::string my_fingerprint = identity.fingerprint();
     rootless::core::SessionManager manager(std::move(identity));
     rootless::core::TorLifecycle tor_lifecycle;
 
-    rootless::tui::App app(manager, my_fingerprint);
+    rootless::tui::App app(manager, my_fingerprint, identity_outcome.vault, identity_outcome.password);
 
     auto screen = ftxui::ScreenInteractive::Fullscreen();
 

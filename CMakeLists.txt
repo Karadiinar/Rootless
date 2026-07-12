@@ -68,6 +68,7 @@ add_library(rootless_core
     src/crypto/double_ratchet.cpp
     src/crypto/safety_number.cpp
     src/crypto/compression.cpp
+    src/crypto/password_kdf.cpp
     src/core/identity.cpp
     src/net/tcp_socket.cpp
     src/net/socks_client.cpp
@@ -79,6 +80,12 @@ add_library(rootless_core
     src/core/session_manager.cpp
     src/core/file_transfer.cpp
     src/core/tor_lifecycle.cpp
+    src/core/encrypted_local_store.cpp
+    src/core/identity_store.cpp
+    src/core/contact_card.cpp
+    src/core/contact_store.cpp
+    src/core/local_vault.cpp
+    src/core/password_input.cpp
 )
 target_include_directories(rootless_core PUBLIC src)
 target_link_libraries(rootless_core PUBLIC ${SODIUM_TARGET} OQS::oqs ${LZMA_TARGET} Threads::Threads)
@@ -96,7 +103,7 @@ endif()
 add_executable(rootless src/main.cpp)
 target_link_libraries(rootless PRIVATE rootless_core)
 
-add_executable(rootless_tui src/tui/main.cpp src/tui/app.cpp)
+add_executable(rootless_tui src/tui/main.cpp src/tui/app.cpp src/tui/identity_setup_screen.cpp)
 target_link_libraries(rootless_tui PRIVATE rootless_core ftxui::component ftxui::dom ftxui::screen)
 
 enable_testing()

@@ -55,15 +55,25 @@ SessionManager::~SessionManager() {
     }
 }
 
-std::string SessionManager::start_listening_via_tor(std::uint16_t virtual_port, std::uint16_t local_port,
-                                                    const std::string& control_host, std::uint16_t control_port) {
+std::string SessionManager::start_listening_via_tor(std::optional<std::vector<unsigned char>> saved_onion_key,
+                                                    bool persist_onion_key, std::uint16_t virtual_port,
+                                                    std::uint16_t local_port, const std::string& control_host,
+                                                    std::uint16_t control_port) {
     if (listener_.has_value()) {
         throw std::runtime_error("already listening; only one listener per process is supported for now");
     }
 
     net::TorController controller = net::TorController::connect(control_host, control_port);
     controller.authenticate();
-    net::OnionService service = controller.add_onion(virtual_port, local_port);
+
+    net::OnionService service;
+    if (saved_onion_key.has_value()) {
+        service = controller.add_onion_with_key(*saved_onion_key, virtual_port, local_port);
+        onion_private_key_blob_ = std::nullopt;
+    } else {
+        service = controller.add_onion(virtual_port, local_port, /*discard_private_key=*/!persist_onion_key);
+        onion_private_key_blob_ = persist_onion_key ? service.private_key_blob : std::nullopt;
+    }
 
     // Tor removes an ephemeral onion service automatically once the
     // control connection that created it closes, so keeping this
@@ -75,6 +85,10 @@ std::string SessionManager::start_listening_via_tor(std::uint16_t virtual_port, 
     accept_thread_ = std::thread(&SessionManager::run_accept_loop, this);
 
     return service.service_id;
+}
+
+std::optional<std::vector<unsigned char>> SessionManager::onion_private_key_blob() const noexcept {
+    return onion_private_key_blob_;
 }
 
 void SessionManager::start_listening_locally(std::uint16_t port) {

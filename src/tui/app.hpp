@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/local_vault.hpp"
 #include "core/session_manager.hpp"
 
 #include <ftxui/component/component.hpp>
@@ -7,6 +8,7 @@
 
 #include <deque>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,7 +43,21 @@ enum class Screen { MainMenu = 0, HostSetup = 1, ClientSetup = 2, Chat = 3 };
 // CLAUDE.md's "What this is" RAM-only bullet.
 class App {
 public:
-    App(core::SessionManager& manager, std::string own_fingerprint);
+    // vault/vault_password: unlike core::TorLifecycle (background-
+    // threaded, so App only ever gets a callback indirection to it — see
+    // set_tor_launch_callback() below), core::LocalVault's own operations
+    // (find_by_nickname(), add_contact(), contacts(), enable_contacts())
+    // are fast, synchronous, local-file calls — comparable in cost to
+    // SessionManager::connected_peers(), not to a multi-second Tor
+    // bootstrap or a multi-chunk file transfer. App calling them directly
+    // on the UI thread, the same way it already calls manager_ directly,
+    // is the right level of indirection here; routing every contacts
+    // operation through a callback would just be ceremony. Both are
+    // references into variables main.cpp owns (constructed by the
+    // identity-setup phase before App exists at all) and may be empty
+    // optionals for the whole run if the user chose a throwaway identity.
+    App(core::SessionManager& manager, std::string own_fingerprint, std::optional<core::LocalVault>& vault,
+        std::optional<crypto::SecureBuffer>& vault_password);
 
     // Builds (once) and returns the root component to hand to
     // ftxui::ScreenInteractive::Loop().
@@ -127,6 +143,14 @@ private:
 
     core::SessionManager& manager_;
     std::string own_fingerprint_;
+    std::optional<core::LocalVault>& vault_;
+    std::optional<crypto::SecureBuffer>& vault_password_;
+
+    // Bare onion address (no ".onion" suffix), set only by a successful
+    // /listen (the real-Tor path) — used by /mycard. Empty if not
+    // listening via Tor (including the /listen-local test path, which
+    // has no meaningful contact-card address to share).
+    std::string listen_onion_address_;
 
     std::deque<LogEntry> log_;
     std::string input_buffer_;
