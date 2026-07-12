@@ -159,14 +159,16 @@ void SessionManager::send_text(const std::string& text) {
     }
 }
 
-void SessionManager::send_file(const std::string& local_path) {
+void SessionManager::send_file(const std::string& local_path, std::size_t chunk_size_override) {
     std::vector<std::string> peers = connected_peers();
     std::size_t sent_to = 0;
 
     for (const auto& fingerprint : peers) {
-        FileSender sender = FileSender::open(local_path); // outside any lock — disk I/O, one reader per peer
+        FileSender sender =
+            FileSender::open(local_path, chunk_size_override); // outside any lock — disk I/O, one reader per peer
         std::array<unsigned char, 16> transfer_id{};
         randombytes_buf(transfer_id.data(), transfer_id.size());
+        FileMetadataEnvelope meta = sender.metadata(transfer_id); // filename/total_size/chunk_count, reused below
 
         bool have_peer = false;
         {
@@ -176,7 +178,7 @@ void SessionManager::send_file(const std::string& local_path) {
             if (have_peer) {
                 ++sent_to;
                 try {
-                    it->second.session->send_file_metadata(sender.metadata(transfer_id));
+                    it->second.session->send_file_metadata(meta);
                 } catch (const std::exception&) {
                     it->second.session->close();
                     have_peer = false;
@@ -200,20 +202,30 @@ void SessionManager::send_file(const std::string& local_path) {
         // stall to any other SessionManager caller to one chunk send
         // (<= kSendTimeoutMs), not the whole transfer.
         std::uint32_t chunk_index = 0;
+        std::uint64_t bytes_sent = 0;
         while (sender.has_more_chunks()) {
             FileChunkEnvelope chunk = sender.next_chunk(transfer_id, chunk_index++); // disk read + compress, OUTSIDE the lock
 
-            std::lock_guard<std::mutex> lock(session_mutex_);
-            auto it = sessions_.find(fingerprint);
-            if (it == sessions_.end() || !it->second.session.has_value()) {
-                break; // peer gone mid-transfer
+            {
+                std::lock_guard<std::mutex> lock(session_mutex_);
+                auto it = sessions_.find(fingerprint);
+                if (it == sessions_.end() || !it->second.session.has_value()) {
+                    break; // peer gone mid-transfer
+                }
+                try {
+                    it->second.session->send_file_chunk(chunk);
+                } catch (const std::exception&) {
+                    it->second.session->close();
+                    break;
+                }
             }
-            try {
-                it->second.session->send_file_chunk(chunk);
-            } catch (const std::exception&) {
-                it->second.session->close();
-                break;
-            }
+            // Only reached on a successful send above (both failure paths
+            // `break` out of the loop entirely) — fired outside
+            // session_mutex_, and chunk_index already holds the
+            // post-increment (1-based) count, exactly "chunks sent so far".
+            bytes_sent += chunk.original_chunk_size;
+            notify_file_send_progress(fingerprint, meta.filename, chunk_index, meta.chunk_count, bytes_sent,
+                                      meta.total_original_size);
         }
     }
 
@@ -245,6 +257,14 @@ void SessionManager::set_file_received_callback(
     on_file_received_ = std::move(callback);
 }
 
+void SessionManager::set_file_send_progress_callback(
+    std::function<void(const std::string&, const std::string&, std::uint32_t, std::uint32_t, std::uint64_t,
+                       std::uint64_t)>
+        callback) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    on_file_send_progress_ = std::move(callback);
+}
+
 void SessionManager::notify_message(const std::string& peer_fingerprint, const std::string& text) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     if (on_message_) {
@@ -264,6 +284,15 @@ void SessionManager::notify_file_received(const std::string& peer_fingerprint, c
     std::lock_guard<std::mutex> lock(callback_mutex_);
     if (on_file_received_) {
         on_file_received_(peer_fingerprint, display_filename, save_path, total_bytes);
+    }
+}
+
+void SessionManager::notify_file_send_progress(const std::string& peer_fingerprint, const std::string& filename,
+                                               std::uint32_t chunk_index, std::uint32_t chunk_count,
+                                               std::uint64_t bytes_sent, std::uint64_t total_bytes) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    if (on_file_send_progress_) {
+        on_file_send_progress_(peer_fingerprint, filename, chunk_index, chunk_count, bytes_sent, total_bytes);
     }
 }
 

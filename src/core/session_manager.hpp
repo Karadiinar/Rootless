@@ -106,7 +106,13 @@ public:
     // stalled peer only ever delays its own transfer. A failure to one
     // peer closes that one entry and moves on to the next, same as
     // send_text(); throws only if there are zero live connected peers.
-    void send_file(const std::string& local_path);
+    // chunk_size_override defaults to kFileChunkSize in production; the
+    // override exists purely so a test can force a multi-chunk transfer
+    // without moving real megabytes over loopback, mirroring
+    // FileSender::open()'s own chunk_size parameter (which this just
+    // forwards to) and Session's handshake_timeout_ms test-speed-override
+    // precedent.
+    void send_file(const std::string& local_path, std::size_t chunk_size_override = kFileChunkSize);
 
     // Same prefix-matching as disconnect(). Throws if zero or more than
     // one connected peer matches.
@@ -125,6 +131,19 @@ public:
     void set_file_received_callback(
         std::function<void(const std::string& peer_fingerprint, const std::string& display_filename,
                            const std::string& save_path, std::uint64_t total_bytes)>
+            callback);
+
+    // Invoked once per chunk successfully sent, from whichever thread is
+    // running send_file() itself (send_file()'s own doc comment already
+    // says it runs on the caller's thread — this fires from right there,
+    // not a separate background thread of its own). Lets a frontend show
+    // real "chunk N/M (bytes/total)" progress instead of a single opaque
+    // gap between "sending..." and "sent" that can otherwise last many
+    // seconds for a large file with no feedback at all.
+    void set_file_send_progress_callback(
+        std::function<void(const std::string& peer_fingerprint, const std::string& filename,
+                           std::uint32_t chunk_index, std::uint32_t chunk_count, std::uint64_t bytes_sent,
+                           std::uint64_t total_bytes)>
             callback);
 
 private:
@@ -159,6 +178,9 @@ private:
     void notify_status(const std::string& text);
     void notify_file_received(const std::string& peer_fingerprint, const std::string& display_filename,
                               const std::string& save_path, std::uint64_t total_bytes);
+    void notify_file_send_progress(const std::string& peer_fingerprint, const std::string& filename,
+                                   std::uint32_t chunk_index, std::uint32_t chunk_count, std::uint64_t bytes_sent,
+                                   std::uint64_t total_bytes);
 
     Identity identity_;
     std::uint32_t handshake_timeout_ms_;
@@ -187,6 +209,8 @@ private:
     std::function<void(const std::string&, const std::string&)> on_message_;
     std::function<void(const std::string&)> on_status_;
     std::function<void(const std::string&, const std::string&, const std::string&, std::uint64_t)> on_file_received_;
+    std::function<void(const std::string&, const std::string&, std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t)>
+        on_file_send_progress_;
 };
 
 } // namespace rootless::core

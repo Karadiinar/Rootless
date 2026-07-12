@@ -70,6 +70,13 @@ int main() {
         print_line("* received '" + display_filename + "' (" + std::to_string(total_bytes) + " bytes) from " +
                    peer_fingerprint.substr(0, 12) + ", saved to " + save_path);
     });
+    manager.set_file_send_progress_callback([](const std::string& peer_fingerprint, const std::string& filename,
+                                               std::uint32_t chunk_index, std::uint32_t chunk_count,
+                                               std::uint64_t bytes_sent, std::uint64_t total_bytes) {
+        print_line("* sending '" + filename + "' to " + peer_fingerprint.substr(0, 12) + ": chunk " +
+                   std::to_string(chunk_index) + "/" + std::to_string(chunk_count) + " (" +
+                   std::to_string(bytes_sent) + "/" + std::to_string(total_bytes) + " bytes)");
+    });
     tor_lifecycle.set_status_callback([](const std::string& text) { print_line("* " + text); });
 
     print_line("Rootless — your identity fingerprint: " + my_fingerprint);

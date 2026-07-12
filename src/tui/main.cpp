@@ -69,6 +69,19 @@ int main() {
         screen.PostEvent(ftxui::Event::Custom);
     });
 
+    manager.set_file_send_progress_callback([&screen, &app](const std::string& peer_fingerprint,
+                                                             const std::string& filename, std::uint32_t chunk_index,
+                                                             std::uint32_t chunk_count, std::uint64_t bytes_sent,
+                                                             std::uint64_t total_bytes) {
+        screen.Post([&app, peer_fingerprint, filename, chunk_index, chunk_count, bytes_sent, total_bytes] {
+            app.push_log(rootless::tui::LogKind::FileEvent,
+                         "sending '" + filename + "' to " + peer_fingerprint.substr(0, 12) + ": chunk " +
+                             std::to_string(chunk_index) + "/" + std::to_string(chunk_count) + " (" +
+                             std::to_string(bytes_sent) + "/" + std::to_string(total_bytes) + " bytes)");
+        });
+        screen.PostEvent(ftxui::Event::Custom);
+    });
+
     tor_lifecycle.set_status_callback([&screen, &app](const std::string& text) {
         screen.Post([&app, text] { app.set_tor_status("Tor: " + text); });
         screen.PostEvent(ftxui::Event::Custom);

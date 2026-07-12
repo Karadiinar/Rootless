@@ -178,6 +178,18 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   doesn't prevent a second, real peer from being accepted afterwards,
   using a short `handshake_timeout_ms` override so the test doesn't wait
   out the real 30s default.
+- `session_manager_file_transfer_test` — a real loopback `SessionManager`
+  pair (unlike `file_transfer_test` below, which drives `FileSender`/
+  `FileReceiver` directly against a raw `Session` pair, this one goes
+  through `SessionManager::send_file()` itself) proving
+  `set_file_send_progress_callback()`: a tiny `chunk_size_override` forces
+  exactly 4 chunks out of a ~200 byte source, and asserts the progress
+  events fire once per chunk with `chunk_index` exactly 1..4 in order,
+  `bytes_sent` monotonically non-decreasing and reaching the full file
+  size by the last chunk, and that `set_file_received_callback()` still
+  reports the correct, fully-reassembled file at the end — the progress
+  callback is purely observational and must not perturb the actual
+  transfer.
 - `file_transfer_test` — a real loopback `Session` pair (same setup as
   `session_test`) driving `FileSender`/`FileReceiver` directly: a
   single-chunk real text file round-trips byte-for-byte with the correct
@@ -642,6 +654,25 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   validation failure is already handled here (all-or-nothing), rather than
   quietly introducing a more forgiving path just for files.
 
+  **Send-side progress reporting (implemented) —
+  `set_file_send_progress_callback()`.** `send_file()`'s existing
+  per-chunk loop fires this once per chunk *successfully* sent (both of
+  the loop's failure paths `break` before reaching it, so a dropped/failed
+  chunk is never reported as progress) with the peer, the sender's own
+  filename, the 1-based `chunk_index`/`chunk_count` (`chunk_index` is
+  already the post-increment count from the existing `chunk_index++`
+  call — no separate counter needed), and running `bytes_sent`/
+  `total_bytes`. Exists because `send_file()` can block its caller for
+  many seconds on a large transfer with previously zero feedback in
+  between "sending" and "sent" — see the `src/tui/` note below on why that
+  gap mattered enough to fix. `send_file()` also gained a
+  `chunk_size_override` parameter (defaulting to `kFileChunkSize`,
+  forwarded straight to `FileSender::open()`) purely so
+  `session_manager_file_transfer_test` can force a real multi-chunk
+  transfer over loopback without moving real megabytes — same test-speed-
+  override precedent as `Session`'s `handshake_timeout_ms` and
+  `FileSender::open()`'s own `chunk_size` parameter.
+
   **Multi-peer support (implemented) — mesh model, no server, no host
   mode.** A "room" is nothing but the set of peers currently in the
   registry — it emerges purely from who's been `/connect`-ed to or
@@ -921,7 +952,13 @@ session handling.
 from <peer>, saved to <path>` line when a transfer completes — same
 pattern every other command/callback in this file already uses
 (catch-and-print on `std::exception`), mirroring `src/tui/`'s own
-`/sendfile` support (see below).
+`/sendfile` support (see below). `set_file_send_progress_callback()`
+prints one `sending '<name>' to <peer>: chunk N/M (bytes/total bytes)`
+line per chunk — the REPL doesn't need any threading for this the way the
+TUI does (see below): `/sendfile` already blocks this process's single
+input-loop thread for the whole transfer, same as `/connect`/`/listen`
+already do for their own network operations, so the progress lines just
+print as they happen, in order, on that same thread.
 
 **Tor lifecycle.** `/tor status` reports `core::TorLifecycle::availability()`
 in one line; `/tor start` (or bare `/tor`) calls `ensure_running()`
@@ -1023,6 +1060,20 @@ right after triggering the send. The chat message reached the other side
 in ~0.1 seconds, long before the multi-second transfer finished (which
 also completed correctly, byte-for-byte identical) — proof the UI thread
 was never blocked, not just that the code compiles.
+
+**Send-side progress, closing the gap the fix above only partly
+addressed.** Backgrounding `send_file()` stopped it from freezing the UI,
+but on its own that just replaces "frozen" with "looks idle for however
+long the transfer takes," with zero feedback either way. `manager.
+set_file_send_progress_callback()` is wired the same way as every other
+`SessionManager` callback here (`screen.Post()` + `PostEvent(Event::
+Custom)`), pushing a `FileEvent`-colored `sending '<name>' to <peer>:
+chunk N/M (bytes/total bytes)` log line once per chunk — fired from
+inside the same background thread `send_file()` itself already runs on,
+not a separate one. Verified against a real 20 MB transfer over loopback:
+three progress lines (`chunk 1/3`, `2/3`, `3/3`) with correct cumulative
+byte counts, followed by `sent file:` on the sender and `received ...
+saved to ...` on the receiver, byte-for-byte identical.
 
 **Tor lifecycle, main-menu level rather than a slash command.** Unlike
 every other command above, Tor setup isn't a `submit_line()` branch — it's
