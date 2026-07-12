@@ -11,6 +11,10 @@
 #include <unistd.h>
 #endif
 
+#ifndef _WIN32
+#include <cerrno>
+#endif
+
 #include <stdexcept>
 #include <utility>
 
@@ -46,6 +50,14 @@ void close_native(native_socket_t socket) {
     closesocket(socket);
 #else
     ::close(socket);
+#endif
+}
+
+bool last_error_is_timeout() {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAETIMEDOUT;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK;
 #endif
 }
 
@@ -167,6 +179,9 @@ void TcpSocket::send_all(const unsigned char* data, std::size_t len) {
         ssize_t n = ::send(to_native(handle_), data + sent, len - sent, 0);
 #endif
         if (n <= 0) {
+            if (n < 0 && last_error_is_timeout()) {
+                throw std::runtime_error("send() timed out");
+            }
             throw std::runtime_error("send() failed");
         }
         sent += static_cast<std::size_t>(n);
@@ -183,10 +198,47 @@ void TcpSocket::recv_all(unsigned char* data, std::size_t len) {
         ssize_t n = ::recv(to_native(handle_), data + received, len - received, 0);
 #endif
         if (n <= 0) {
+            if (n < 0 && last_error_is_timeout()) {
+                throw std::runtime_error("recv() timed out");
+            }
             throw std::runtime_error("connection closed or recv() failed");
         }
         received += static_cast<std::size_t>(n);
     }
+}
+
+void TcpSocket::set_recv_timeout(std::uint32_t milliseconds) {
+#ifdef _WIN32
+    DWORD timeout = milliseconds;
+    if (setsockopt(to_native(handle_), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
+                    sizeof(timeout)) != 0) {
+        throw std::runtime_error("failed to set socket receive timeout");
+    }
+#else
+    timeval tv{};
+    tv.tv_sec = milliseconds / 1000;
+    tv.tv_usec = static_cast<suseconds_t>((milliseconds % 1000) * 1000);
+    if (setsockopt(to_native(handle_), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+        throw std::runtime_error("failed to set socket receive timeout");
+    }
+#endif
+}
+
+void TcpSocket::set_send_timeout(std::uint32_t milliseconds) {
+#ifdef _WIN32
+    DWORD timeout = milliseconds;
+    if (setsockopt(to_native(handle_), SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout),
+                    sizeof(timeout)) != 0) {
+        throw std::runtime_error("failed to set socket send timeout");
+    }
+#else
+    timeval tv{};
+    tv.tv_sec = milliseconds / 1000;
+    tv.tv_usec = static_cast<suseconds_t>((milliseconds % 1000) * 1000);
+    if (setsockopt(to_native(handle_), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        throw std::runtime_error("failed to set socket send timeout");
+    }
+#endif
 }
 
 std::string TcpSocket::recv_line() {

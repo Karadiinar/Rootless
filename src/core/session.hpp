@@ -5,11 +5,23 @@
 #include "net/tcp_socket.hpp"
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 
 namespace rootless::core {
+
+// Bounds how long a handshake attempt (from_initiator_handshake() /
+// from_responder_handshake()) may block before giving up, so a peer that
+// opens a connection but never completes the handshake can't hang the
+// caller (SessionManager's accept loop, or a REPL thread doing
+// connect_via_tor()/connect_locally()) forever. 30s is generous relative
+// to real Tor circuit-building jitter while still bounding a stuck/hostile
+// connection to a noticeable, not infinite, delay. Declared here rather
+// than in session.cpp (this codebase's usual constant placement) because a
+// default-argument value must be visible wherever the function is called.
+inline constexpr std::uint32_t kHandshakeTimeoutMs = 30000;
 
 // A single encrypted, authenticated connection to one peer: the wire
 // framing and handshake-over-the-wire glue that `crypto/` (pure primitives,
@@ -37,14 +49,22 @@ public:
     // Runs the handshake as the initiator (we opened this connection) over
     // an already-connected socket: waits for the peer's ResponderHello,
     // sends our InitiatorHello, and seeds the ratchet. Throws
-    // std::runtime_error on any protocol/signature failure.
-    static Session from_initiator_handshake(net::TcpSocket socket, const Identity& identity);
+    // std::runtime_error on any protocol/signature failure, including a
+    // handshake that doesn't complete within handshake_timeout_ms. Once the
+    // handshake succeeds, the returned Session's socket has no receive
+    // timeout (idle chat must never look like a failure) but a permanent
+    // send timeout (see session.cpp) — a blocked send only ever means a
+    // genuinely unresponsive peer, never legitimate silence.
+    static Session from_initiator_handshake(net::TcpSocket socket, const Identity& identity,
+                                             std::uint32_t handshake_timeout_ms = kHandshakeTimeoutMs);
 
     // Runs the handshake as the responder (the peer opened this
     // connection, e.g. via our onion service) over an already-accepted
     // socket: sends our ResponderHello, waits for their InitiatorHello, and
-    // seeds the ratchet.
-    static Session from_responder_handshake(net::TcpSocket socket, const Identity& identity);
+    // seeds the ratchet. Same timeout/exception behavior as
+    // from_initiator_handshake() above.
+    static Session from_responder_handshake(net::TcpSocket socket, const Identity& identity,
+                                             std::uint32_t handshake_timeout_ms = kHandshakeTimeoutMs);
 
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;

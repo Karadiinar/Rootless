@@ -32,7 +32,13 @@ namespace rootless::core {
 // know or care how its socket came to be.
 class SessionManager {
 public:
-    explicit SessionManager(Identity identity);
+    // handshake_timeout_ms is passed through to every
+    // Session::from_initiator_handshake()/from_responder_handshake() call
+    // this manager makes; the default matches Session's own default. The
+    // parameter exists mainly for tests that want a short timeout so a
+    // stalled-handshake regression test doesn't have to wait out the real
+    // default (see session_manager_test.cpp).
+    explicit SessionManager(Identity identity, std::uint32_t handshake_timeout_ms = kHandshakeTimeoutMs);
     ~SessionManager();
 
     SessionManager(const SessionManager&) = delete;
@@ -125,6 +131,7 @@ private:
     void notify_status(const std::string& text);
 
     Identity identity_;
+    std::uint32_t handshake_timeout_ms_;
 
     std::optional<net::TorController> tor_controller_;
 

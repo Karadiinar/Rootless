@@ -7,7 +7,8 @@
 
 namespace rootless::core {
 
-SessionManager::SessionManager(Identity identity) : identity_(std::move(identity)) {}
+SessionManager::SessionManager(Identity identity, std::uint32_t handshake_timeout_ms)
+    : identity_(std::move(identity)), handshake_timeout_ms_(handshake_timeout_ms) {}
 
 SessionManager::~SessionManager() {
     // Every background thread here touches `this` (session_mutex_,
@@ -83,7 +84,7 @@ void SessionManager::start_listening_locally(std::uint16_t port) {
 void SessionManager::connect_via_tor(const std::string& onion_address, std::uint16_t virtual_port,
                                      const std::string& socks_host, std::uint16_t socks_port) {
     net::TcpSocket socket = net::connect_via_socks5(socks_host, socks_port, onion_address, virtual_port);
-    Session session = Session::from_initiator_handshake(std::move(socket), identity_);
+    Session session = Session::from_initiator_handshake(std::move(socket), identity_, handshake_timeout_ms_);
     notify_status("connected to " + session.peer_fingerprint());
     notify_status("before trusting this conversation, compare safety numbers with your peer over a channel you already "
                   "trust (e.g. a voice call) — run /safetynumber <peer>");
@@ -92,7 +93,7 @@ void SessionManager::connect_via_tor(const std::string& onion_address, std::uint
 
 void SessionManager::connect_locally(const std::string& host, std::uint16_t port) {
     net::TcpSocket socket = net::TcpSocket::connect(host, port);
-    Session session = Session::from_initiator_handshake(std::move(socket), identity_);
+    Session session = Session::from_initiator_handshake(std::move(socket), identity_, handshake_timeout_ms_);
     notify_status("connected to " + session.peer_fingerprint());
     notify_status("before trusting this conversation, compare safety numbers with your peer over a channel you already "
                   "trust (e.g. a voice call) — run /safetynumber <peer>");
@@ -194,7 +195,7 @@ void SessionManager::run_accept_loop() {
         }
 
         try {
-            Session session = Session::from_responder_handshake(std::move(conn), identity_);
+            Session session = Session::from_responder_handshake(std::move(conn), identity_, handshake_timeout_ms_);
             notify_status("incoming connection from " + session.peer_fingerprint());
             notify_status("before trusting this conversation, compare safety numbers with your peer over a channel you "
                           "already trust (e.g. a voice call) — run /safetynumber <peer>");

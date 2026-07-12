@@ -101,6 +101,14 @@ std::string hex_encode(const std::array<unsigned char, 32>& bytes) {
     return std::string(hex.data());
 }
 
+// Applied permanently to a Session's socket once the handshake completes,
+// unlike the handshake timeout (which is cleared back to blocking-forever
+// before the Session is returned). Safe to leave on for the connection's
+// whole lifetime because, unlike receive, a blocked *send* only ever means
+// genuine receiver-side backpressure (a dead/unresponsive peer) — never
+// legitimate silence the way an idle conversation's receive side is.
+constexpr std::uint32_t kSendTimeoutMs = 15000;
+
 } // namespace
 
 Session::Session(net::TcpSocket socket, crypto::DoubleRatchet ratchet, std::array<unsigned char, 32> local_identity_key,
@@ -109,7 +117,11 @@ Session::Session(net::TcpSocket socket, crypto::DoubleRatchet ratchet, std::arra
       local_identity_key_(local_identity_key), peer_identity_key_(peer_identity_key),
       peer_fingerprint_(hex_encode(peer_identity_key)), associated_data_(std::move(associated_data)) {}
 
-Session Session::from_initiator_handshake(net::TcpSocket socket, const Identity& identity) {
+Session Session::from_initiator_handshake(net::TcpSocket socket, const Identity& identity,
+                                           std::uint32_t handshake_timeout_ms) {
+    socket.set_recv_timeout(handshake_timeout_ms);
+    socket.set_send_timeout(handshake_timeout_ms);
+
     auto responder_bytes = net::recv_frame(socket);
     ResponderHello responder_hello = deserialize_responder_hello(responder_bytes);
 
@@ -123,11 +135,21 @@ Session Session::from_initiator_handshake(net::TcpSocket socket, const Identity&
                                                                   responder_hello.ephemeral_public_key);
     auto ad = build_associated_data(identity.public_key(), responder_hello.identity_public_key);
 
+    // Handshake done: idle chat is normal and must never look like a
+    // failure, so the receive timeout goes away; the send timeout stays on
+    // permanently (see kSendTimeoutMs above).
+    socket.set_recv_timeout(0);
+    socket.set_send_timeout(kSendTimeoutMs);
+
     return Session(std::move(socket), std::move(ratchet), identity.public_key(), responder_hello.identity_public_key,
                   std::move(ad));
 }
 
-Session Session::from_responder_handshake(net::TcpSocket socket, const Identity& identity) {
+Session Session::from_responder_handshake(net::TcpSocket socket, const Identity& identity,
+                                           std::uint32_t handshake_timeout_ms) {
+    socket.set_recv_timeout(handshake_timeout_ms);
+    socket.set_send_timeout(handshake_timeout_ms);
+
     DHKeyPair own_ephemeral = DHKeyPair::generate();
     PqKeyPair own_pq = PqKeyPair::generate();
     ResponderHello our_hello = crypto::make_responder_hello(identity, own_ephemeral, own_pq);
@@ -142,6 +164,9 @@ Session Session::from_responder_handshake(net::TcpSocket socket, const Identity&
 
     auto ratchet = crypto::DoubleRatchet::initialize_as_responder(std::move(root_key), std::move(own_ephemeral));
     auto ad = build_associated_data(identity.public_key(), initiator_hello.identity_public_key);
+
+    socket.set_recv_timeout(0);
+    socket.set_send_timeout(kSendTimeoutMs);
 
     return Session(std::move(socket), std::move(ratchet), identity.public_key(), initiator_hello.identity_public_key,
                   std::move(ad));

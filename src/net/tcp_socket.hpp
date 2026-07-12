@@ -43,6 +43,15 @@ public:
     // EOF or error.
     void recv_all(unsigned char* data, std::size_t len);
 
+    // Bounds how long a subsequent recv_all()/recv_line() (send_all()) call
+    // may block before throwing std::runtime_error("recv() timed out")
+    // ("send() timed out"). 0 restores the default blocking-forever
+    // behavior. A failed setsockopt() throws rather than failing silently —
+    // silently keeping the socket unbounded would defeat the point of
+    // calling this at all.
+    void set_recv_timeout(std::uint32_t milliseconds);
+    void set_send_timeout(std::uint32_t milliseconds);
+
     // Reads a single line terminated by '\n' (a plain '\r', if present
     // immediately before it, is stripped too) — used for the Tor control
     // protocol and the SOCKS5 handshake's fixed-format messages. Reads one

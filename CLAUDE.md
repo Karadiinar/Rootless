@@ -106,6 +106,13 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   identically, corrupt length prefix is rejected.
 - `safety_number_test` — order-independence regardless of argument order,
   sensitivity to either input key changing, and digit/group format sanity.
+- `tcp_socket_test` — `set_recv_timeout()`/`set_send_timeout()`: a recv
+  timeout fires within a bounded window against a peer that connects but
+  never sends, `set_recv_timeout(0)` genuinely restores blocking-forever
+  (not just a longer timeout), and a send timeout fires against a peer
+  that never drains its socket (best-effort — OS buffer sizing means this
+  last one is empirically reliable, not guaranteed; see the file's own
+  comment).
 - `socks_client_test` — SOCKS5 handshake framing/parsing against a local
   fake proxy, then proves the returned socket is a plain data pipe.
 - `tor_controller_test` — the NULL-auth control-port flow (PROTOCOLINFO,
@@ -128,7 +135,12 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   end up mutually connected, a message from one fans out to the other two
   with correct sender attribution, disconnecting one edge (by fingerprint
   prefix) leaves the other two peers' sessions undisturbed, and all three
-  `SessionManager`s tear down cleanly without hanging.
+  `SessionManager`s tear down cleanly without hanging. Also covers the
+  accept-loop handshake-timeout fix (see `session_manager.cpp` below): a
+  stalled inbound connection (raw `TcpSocket::connect()`, no handshake)
+  doesn't prevent a second, real peer from being accepted afterwards,
+  using a short `handshake_timeout_ms` override so the test doesn't wait
+  out the real 30s default.
 
 These `net/` tests run against fake local servers, not real Tor (not
 installed in most dev/CI environments). They — and the full REPL — were
@@ -283,13 +295,17 @@ invariant below.
 Transport primitives, no knowledge of message plaintext or ratchet state.
 
 - **`tcp_socket.{hpp,cpp}`** — `TcpSocket`, a minimal blocking cross-platform
-  TCP socket (connect/listen/accept/send_all/recv_all/recv_line). The OS
-  handle is stored as an opaque `std::intptr_t` specifically so this header
-  never pulls `<winsock2.h>`/`<sys/socket.h>` into the rest of the codebase.
+  TCP socket (connect/listen/accept/send_all/recv_all/recv_line, plus
+  `set_recv_timeout()`/`set_send_timeout()` — see the `SessionManager`
+  entry below for why those exist). The OS handle is stored as an opaque
+  `std::intptr_t` specifically so this header never pulls
+  `<winsock2.h>`/`<sys/socket.h>` into the rest of the codebase.
   Deliberately synchronous — this project only ever talks to a handful of
   endpoints at once, so blocking calls on dedicated threads are simpler than
-  an event loop, at least until the session manager needs to multiplex many
-  peers concurrently (revisit this choice if/when it does).
+  an event loop. Multi-peer mesh support did eventually need the session
+  manager to bound how long those blocking calls can run (see below) — but
+  that turned out to be solvable with per-call timeouts rather than a
+  rewrite to async I/O, so this class is still deliberately synchronous.
 
   **Real bug, now fixed — read this before "just close the socket to
   unblock another thread":** `close()` used to call only the OS `close()`.
@@ -371,6 +387,23 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   `SessionManager`, which is what lets `session_test` exercise the whole
   handshake+ratchet+framing stack with no Tor involved.
 
+  **Handshake timeout + permanent send timeout (implemented).** Both
+  factories take an optional `handshake_timeout_ms` (default
+  `kHandshakeTimeoutMs`, 30s) applied to the socket via
+  `TcpSocket::set_recv_timeout()`/`set_send_timeout()` for the duration of
+  the handshake only — a peer that opens a connection but never completes
+  it now fails with a timeout instead of hanging the caller forever (see
+  the `SessionManager` entry below for why that mattered for multi-peer).
+  Once the handshake succeeds, the receive timeout is cleared back to
+  blocking-forever before the `Session` is returned — idle chat (no
+  message for hours) is completely normal and must never look like a
+  failure — but a `kSendTimeoutMs` (15s) send timeout is applied
+  permanently for the connection's whole lifetime. This asymmetry is
+  deliberate, not an oversight: a blocked *receive* can legitimately mean
+  "nobody's typing," but a blocked *send* only ever means the OS couldn't
+  hand the data off because the peer isn't draining its socket — genuine
+  backpressure from a dead or unresponsive peer, never legitimate silence.
+
   **Thread-safety note, load-bearing:** `send_text()` (called from the
   REPL thread) and `receive_text()` (called from a dedicated reader thread
   in `SessionManager`) can run concurrently on the same `Session`, and both
@@ -388,7 +421,11 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   connect entry points (`connect_via_tor()` / `connect_locally()`) differ
   only in how the `TcpSocket` is obtained; everything after that is
   identical. Runs one accept-loop thread and one reader-loop thread *per
-  connected peer*.
+  connected peer*. The constructor takes an optional
+  `handshake_timeout_ms` (passed through to every
+  `Session::from_*_handshake()` call this manager makes) — it exists
+  mainly so tests can use a short override instead of waiting out the real
+  default; see `session_manager_test`'s stalled-inbound-connection case.
 
   **Multi-peer support (implemented) — mesh model, no server, no host
   mode.** A "room" is nothing but the set of peers currently in the
@@ -426,21 +463,58 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   already had for its one stale reader thread, generalized to erase-
   instead-of-overwrite.
 
-  **Known simplifications, not yet fixed (new for multi-peer):** the
-  accept loop still runs each inbound handshake synchronously (as it
-  always has), so a slow/stalled inbound connection can delay accepting
-  others while its handshake is pending — fixing this would need new
-  `TcpSocket` API to make a handshake-in-progress interruptible, out of
-  scope here (see `net/tcp_socket.hpp`'s own note about revisiting
-  blocking I/O if/when multiplexing many peers matters). `send_text()`'s
-  fan-out holds `session_mutex_` across all N sequential blocking
-  per-peer sends, so one stalled peer's socket write can stall every
-  other `SessionManager` operation until it resolves or errors — there's
-  no per-peer send timeout. Neither is a deadlock (verified: the only
-  lock nesting order anywhere is `session_mutex_` → `Session`'s own
-  `ratchet_mutex_`, held only transiently inside `encrypt()`/`decrypt()`,
-  never reversed), just a liveness cost accepted for a manually-formed
-  mesh of a handful of peers.
+  **Real bug, now fixed — read this before assuming a stalled inbound
+  connection can't hang the accept loop:** the accept loop used to run
+  each inbound handshake synchronously with no timeout, so a peer that
+  opened a connection but never completed the handshake hung that thread
+  in `recv_frame` forever — `listener_->accept()` was never called again,
+  so no other inbound peer could connect until the stuck one resolved. The
+  fix is the `handshake_timeout_ms` described under `Session` above: the
+  accept loop now abandons a stuck handshake after `kHandshakeTimeoutMs`
+  (30s) and loops back to `accept()`, via the same `TcpSocket` timeout API
+  used for the send-side fix below. **This bounds the delay, it does not
+  make the accept loop concurrent** — a stalled/hostile inbound connection
+  now costs at most one `kHandshakeTimeoutMs` of delay to the next real
+  connection, not an indefinite hang, but handshakes still happen one at a
+  time. Covered by `session_manager_test`'s stalled-inbound-connection
+  case (a raw `TcpSocket::connect()` that completes the TCP handshake and
+  then sends nothing, using a short `handshake_timeout_ms` override so the
+  test doesn't wait out the real 30s default).
+
+  **Real bug, now fixed — read this before assuming `send_text()`'s
+  fan-out can't stall the whole registry:** `send_text()`'s fan-out held
+  `session_mutex_` across all N sequential blocking per-peer sends with no
+  per-peer send timeout, so one stalled peer's socket write could stall
+  every other `SessionManager` operation (new connections, disconnects,
+  every reader thread's registry access) until it resolved or errored. The
+  fix is the permanent `kSendTimeoutMs` (15s) send timeout described under
+  `Session` above, applied once a `Session`'s handshake completes;
+  `send_text()`'s existing per-peer `try`/`catch` (already closing that
+  one entry on any exception) needed no changes — a timeout just becomes
+  another send failure.
+
+  **Known simplification, deliberately not escalated further:** this
+  bounds `session_mutex_`'s worst-case hold time to `N × kSendTimeoutMs`
+  (every peer stalled at once) rather than eliminating lock-holding across
+  blocking I/O entirely. Eliminating it would mean mirroring
+  `run_reader_loop()`'s pattern of snapshotting a raw `Session*` outside
+  the lock — but that pattern is only safe there because it snapshots
+  exactly *one* entry (its own), relying on the single-writer invariant
+  below. A `send_text()` snapshot spans *all* N entries at once: a
+  *different* peer's reader thread could concurrently reset its own entry
+  while `send_text()` is still mid-send through that now-dangling
+  pointer — a genuine use-after-free, not a theoretical one. The correct
+  fix for that (`SessionEntry::session` becoming `std::shared_ptr<Session>`
+  instead of `std::optional<Session>`, so a snapshot copy keeps the object
+  alive) touches every method in this file that reads or writes
+  `entry.session` — real blast radius for a liveness-only problem. Neither
+  the bounded hold nor the (unchanged) full lock-holding is a deadlock
+  risk (verified: the only lock nesting order anywhere is
+  `session_mutex_` → `Session`'s own `ratchet_mutex_`, held only
+  transiently inside `encrypt()`/`decrypt()`, never reversed) — this is a
+  liveness cost accepted for a manually-formed mesh of a handful of peers.
+  If that assumption stops holding, the `shared_ptr` refactor above is the
+  next escalation step, not a speculative rewrite to build now.
 
   **Real bug, now fixed — read this before changing any thread lifetime
   here:** the first version spawned the accept-loop and reader-loop threads
@@ -616,6 +690,62 @@ stock Android) changes the calculus in a few concrete ways:
 - **Concrete prerequisite, not yet done:** no `LICENSE` file exists in this
   repo, and F-Droid requires an OSI-approved FOSS license to be eligible at
   all. Needed before this is a real target, not just a nice-to-have.
+
+## Future: frontend clients — TUI and GUI (concept, not implemented)
+
+Two more frontends are worth planning for eventually, alongside the
+existing terminal REPL and the Android port above: a proper **TUI**
+(built to run wherever a terminal exists — SSH sessions, a VM console,
+old hardware) and a lightweight **GUI** for people who'd rather not use a
+terminal at all. Both pay off the same design decision the REPL already
+benefits from: `rootless_core` is a separate static library
+(`CMakeLists.txt`) specifically so a new frontend is just another
+executable target linking it, same as `rootless` does today — no changes
+to `crypto/`, `net/`, or `core/` needed for either.
+
+**The one rule that must survive regardless of which toolkit either ends
+up using** — the same RAM-only constraint already listed under "What this
+is," restated here because a UI is exactly where it's most tempting to
+quietly break: cosmetic, local-only state is fine to persist (window
+size/position, theme, font size, panel layout, notification sound
+preference, last-used host/port for local testing) — none of it reveals
+who you talked to or what was said. What must never persist, in either
+frontend, no matter how natural it feels in GUI/TUI-land: identity keys,
+ratchet/session state, message content or history, peer
+fingerprints/safety numbers, and room membership (the current
+connected-peers list from `SessionManager`). No "recent contacts," no
+chat history, no membership list — these are exactly the features a UI
+naturally wants to add for convenience, and exactly the ones that would
+undo the whole RAM-only guarantee.
+
+- **TUI.** `src/main.cpp`'s current REPL already satisfies "runs anywhere
+  a terminal exists" in spirit — plain stdin/stdout, zero extra runtime
+  dependency. The real work is upgrading that into an actual split-pane
+  terminal UI (a message-history pane, an input line, a status bar)
+  without losing that portability. Two realistic paths when this gets
+  built: hand-rolled ANSI escape sequences (zero new dependency, most
+  universally portable, but more manual work for panes/scrolling/redraw),
+  or a small cross-platform C++ TUI library such as FTXUI (C++17,
+  MIT-licensed, genuinely cross-platform including Windows). Specifically
+  avoid reaching for ncurses out of habit — it's POSIX-only and would need
+  a PDCurses-style shim on Windows, which cuts directly against "runs on
+  anything" for a project that already targets Windows/macOS/Linux from
+  one codebase.
+
+- **GUI.** The brief is "lightweight" and "more approachable for
+  non-technical users" without compromising anything — those two pull in
+  different directions from most toolkits' defaults, so the choice matters.
+  Candidates, with honest tradeoffs: Dear ImGui plus a minimal backend
+  (SDL2/GLFW + OpenGL) is small (a few MB, no heavy runtime), MIT-licensed,
+  and genuinely cross-platform, but has a distinct "developer tool" look
+  out of the box that would need deliberate styling to read as a consumer
+  chat app rather than a debug panel; Qt is far more polished and
+  batteries-included by default but is a substantially heavier dependency
+  with LGPL/commercial licensing terms worth checking before adopting;
+  GTK/FLTK sit lighter than Qt but have a weaker native feel on Windows/
+  macOS. Not a decision to resolve now — just don't default to Qt purely
+  because it's the familiar choice without weighing the weight/licensing
+  cost against what "lightweight" was asking for.
 
 ## Dependency policy
 

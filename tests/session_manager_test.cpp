@@ -1,5 +1,6 @@
 #include "core/identity.hpp"
 #include "core/session_manager.hpp"
+#include "net/tcp_socket.hpp"
 
 #include <sodium.h>
 
@@ -113,6 +114,33 @@ int main() {
     assert(carol.connected_peers().size() == 2);
     assert(alice.connected_peers()[0] == carol_fp);
     assert(bob.connected_peers()[0] == carol_fp);
+
+    // (d) Gap A regression: a stalled inbound connection that never
+    // completes its handshake must not prevent a second, real peer from
+    // being accepted afterwards — it must only delay it, bounded by
+    // handshake_timeout_ms. Uses a short override here so the test stays
+    // fast instead of waiting out the real (30s) production default; this
+    // proves the delay is bounded, not that accepting became concurrent —
+    // the accept loop still handles one handshake at a time.
+    constexpr std::uint16_t kEvePort = 19302;
+    core::Identity eve_identity;
+    core::Identity dave_identity;
+    std::string dave_fp = dave_identity.fingerprint();
+
+    core::SessionManager eve(std::move(eve_identity), /*handshake_timeout_ms=*/300);
+    eve.start_listening_locally(kEvePort);
+
+    // A raw TCP connect with no application-level handshake at all — stands
+    // in for a stalled/hostile inbound peer, the same way socks_client_test
+    // fakes a SOCKS server instead of needing a real one. This completes
+    // the TCP handshake and then does nothing further, so eve's accept loop
+    // hangs on it until handshake_timeout_ms is up.
+    net::TcpSocket stalled_conn = net::TcpSocket::connect("127.0.0.1", kEvePort);
+
+    core::SessionManager dave(std::move(dave_identity));
+    dave.connect_locally("127.0.0.1", kEvePort);
+    assert(wait_until([&]() { return eve.connected_peers().size() == 1; }, std::chrono::seconds(2)));
+    assert(eve.connected_peers()[0] == dave_fp);
 
     std::printf("all tests passed\n");
     return 0;
