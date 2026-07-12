@@ -27,12 +27,7 @@ SessionManager::~SessionManager() {
     // The accept thread is stopped FIRST, specifically so no new entry can
     // appear in sessions_ from this point on — the rest of teardown can
     // then safely enumerate a registry nothing else is still mutating.
-    if (listener_.has_value()) {
-        listener_->close();
-    }
-    if (accept_thread_.joinable()) {
-        accept_thread_.join();
-    }
+    stop_listening();
 
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
@@ -62,7 +57,8 @@ std::string SessionManager::start_listening_via_tor(std::optional<std::vector<un
                                                     std::uint16_t local_port, const std::string& control_host,
                                                     std::uint16_t control_port) {
     if (listener_.has_value()) {
-        throw std::runtime_error("already listening; only one listener per process is supported for now");
+        notify_status("switching listeners: stopping the previous one first");
+        stop_listening();
     }
 
     net::TorController controller = net::TorController::connect(control_host, control_port);
@@ -95,11 +91,24 @@ std::optional<std::vector<unsigned char>> SessionManager::onion_private_key_blob
 
 void SessionManager::start_listening_locally(std::uint16_t port) {
     if (listener_.has_value()) {
-        throw std::runtime_error("already listening; only one listener per process is supported for now");
+        notify_status("switching listeners: stopping the previous one first");
+        stop_listening();
     }
 
     listener_.emplace(net::TcpSocket::listen(port));
     accept_thread_ = std::thread(&SessionManager::run_accept_loop, this);
+}
+
+void SessionManager::stop_listening() {
+    if (listener_.has_value()) {
+        listener_->close(); // unblocks run_accept_loop()'s blocked accept()
+    }
+    if (accept_thread_.joinable()) {
+        accept_thread_.join();
+    }
+    listener_.reset();
+    tor_controller_.reset(); // no-op if we were listening locally (never set)
+    onion_private_key_blob_.reset();
 }
 
 void SessionManager::connect_via_tor(const std::string& onion_address, std::uint16_t virtual_port,

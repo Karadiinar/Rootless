@@ -88,6 +88,25 @@ public:
     // Test-mode: a plain local TCP listener, no Tor involved at all.
     void start_listening_locally(std::uint16_t port);
 
+    // Stops accepting new inbound connections. If the current listener came
+    // from start_listening_via_tor(), also drops the Tor control connection
+    // that's keeping its onion service alive — Tor removes an ephemeral
+    // onion service automatically once that connection closes (the same
+    // fact start_listening_via_tor()'s own doc comment already relies on).
+    // A no-op if not currently listening. Existing peer sessions in
+    // sessions_ are completely untouched: the accept loop only ever governs
+    // *new* inbound connections, never anything already registered. Both
+    // start_listening_via_tor() and start_listening_locally() call this
+    // internally instead of throwing when already listening, so calling
+    // either again hot-swaps the listener (same mode on a different port,
+    // or switching between Tor and local entirely) without disturbing any
+    // connected peer. Not thread-safe against a concurrent call to this or
+    // either start_listening_*() from another thread — same
+    // single-calling-thread assumption those two already make today (each
+    // REPL/TUI has exactly one thread that ever drives the listen
+    // lifecycle).
+    void stop_listening();
+
     // Real path: dial a peer's onion address through Tor's SOCKS proxy.
     // Can be called repeatedly for different peers to build up a mesh; a
     // duplicate connection to an already-registered peer is dropped (not

@@ -1082,9 +1082,36 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   background thread here is joined before destruction, not just
   eventually finished.
 
-  **Known simplification, not yet fixed:** only one listener per process
-  (calling `start_listening_via_tor()`/`start_listening_locally()` twice
-  throws rather than hot-swapping).
+  **Real bug, now fixed — restarting/switching a listener without
+  restarting the whole process.** `start_listening_via_tor()`/
+  `start_listening_locally()` used to throw "already listening" if called
+  a second time, so the only way to switch modes (e.g. picked "local
+  testing" from the TUI menu but meant real Tor) or move to a different
+  port was to quit and relaunch the entire process — needlessly dropping
+  every already-connected peer too, even though switching *how new peers
+  reach you* has nothing to do with peers you're already talking to. The
+  fix: a new `stop_listening()` closes `listener_` (unblocking
+  `run_accept_loop()`'s blocked `accept()`, the same `close()`-then-`join()`
+  sequence `~SessionManager()` already used and had already proven safe),
+  joins `accept_thread_`, and resets `listener_`/`tor_controller_`/
+  `onion_private_key_blob_` — tearing down a Tor-backed listener's onion
+  service too, since Tor removes an ephemeral onion service automatically
+  once the control connection that created it closes. Both
+  `start_listening_via_tor()` and `start_listening_locally()` now call
+  this instead of throwing when already listening, turning a second call
+  into a transparent hot-swap; `~SessionManager()` was refactored to call
+  the same method for its own listener-teardown step rather than
+  duplicating it. `sessions_` and every connected peer's `Session` are
+  completely untouched by this path — the accept loop only ever governs
+  *new* inbound connections. Not thread-safe against a concurrent call to
+  this or either `start_listening_*()` from a different thread — same
+  single-calling-thread assumption those two already made before this fix
+  (each REPL/TUI has exactly one thread driving the listen lifecycle), not
+  a new limitation introduced here. Covered by `session_manager_test.cpp`
+  case (e): hot-swapping a local listener to a different port mid-test,
+  confirming the old port genuinely stops accepting, the new port works,
+  and a peer connected before the swap can still exchange a message
+  afterward.
 
   **No live nickname/presence protocol for an unrecognized peer** —
   `peer_fingerprint()` (hex Ed25519 identity key) is still the only label

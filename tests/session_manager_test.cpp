@@ -160,6 +160,58 @@ int main() {
     assert(wait_until([&]() { return eve.connected_peers().size() == 1; }, std::chrono::seconds(2)));
     assert(eve.connected_peers()[0] == dave_fp);
 
+    // (e) Real bug, now fixed: start_listening_locally()/
+    // start_listening_via_tor() used to throw "already listening" if
+    // called a second time, forcing a whole-process restart just to switch
+    // ports or modes. Now it hot-swaps: stops the old listener and starts
+    // the new one, leaving every already-connected peer session untouched.
+    constexpr std::uint16_t kFrankPortA = 19303;
+    constexpr std::uint16_t kFrankPortB = 19304;
+    core::Identity frank_identity;
+    core::Identity henry_identity;
+    core::Identity grace_identity;
+    std::string frank_fp = frank_identity.fingerprint();
+    std::string henry_fp = henry_identity.fingerprint();
+
+    core::SessionManager frank(std::move(frank_identity));
+    core::SessionManager henry(std::move(henry_identity));
+    core::SessionManager grace(std::move(grace_identity));
+
+    frank.start_listening_locally(kFrankPortA);
+    henry.connect_locally("127.0.0.1", kFrankPortA);
+    assert(wait_until([&]() { return frank.connected_peers().size() == 1; }, kTimeout));
+    assert(frank.connected_peers()[0] == henry_fp);
+
+    // Hot-swap to a different port — must not throw, must not disturb the
+    // existing connection to henry.
+    frank.start_listening_locally(kFrankPortB);
+    assert(frank.connected_peers().size() == 1);
+    assert(frank.connected_peers()[0] == henry_fp);
+
+    // The old listener is really stopped: a fresh connect attempt to port A
+    // must fail now.
+    bool old_port_still_listening = true;
+    try {
+        net::TcpSocket::connect("127.0.0.1", kFrankPortA);
+    } catch (const std::exception&) {
+        old_port_still_listening = false;
+    }
+    assert(!old_port_still_listening);
+
+    // The new port works, and henry's pre-existing connection to frank
+    // still works throughout (a message actually round-trips).
+    grace.connect_locally("127.0.0.1", kFrankPortB);
+    assert(wait_until([&]() { return frank.connected_peers().size() == 2; }, kTimeout));
+    assert(wait_until([&]() { return grace.connected_peers().size() == 1; }, kTimeout));
+    assert(grace.connected_peers()[0] == frank_fp);
+
+    MessageSink frank_inbox;
+    frank.set_message_callback(frank_inbox.callback());
+    henry.send_text("still alive after the hot-swap");
+    assert(wait_until([&]() { return frank_inbox.size() == 1; }, kTimeout));
+    assert(frank_inbox.messages[0].peer_fingerprint == henry_fp);
+    assert(frank_inbox.messages[0].text == "still alive after the hot-swap");
+
     std::printf("all tests passed\n");
     return 0;
     // alice/bob/carol destruct here — a hang would mean a thread-lifetime
