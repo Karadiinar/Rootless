@@ -10,10 +10,12 @@ layer, `src/net/` transport primitives, and `src/core/session.*` /
 `session_manager.*` (tying a connection to a handshake + `DoubleRatchet`)
 are all implemented and tested — including against a real running Tor
 instance, not just mocks or local-only runs. `src/main.cpp` is a working
-IRC-style REPL, not just a smoke test. Everything under "Planned
-architecture" is still design intent, not code — do not assume it exists
-until you've checked. When implementing a planned piece, update this file
-to move it from "planned" to "implemented."
+IRC-style REPL, not just a smoke test, and `src/tui/` is a working
+split-pane terminal UI built on FTXUI, both driving the same
+`SessionManager` API. Everything under "Planned architecture" is still
+design intent, not code — do not assume it exists until you've checked.
+When implementing a planned piece, update this file to move it from
+"planned" to "implemented."
 
 ## What this is
 
@@ -778,6 +780,86 @@ Keep the module boundaries as sketched throughout this section
 `core/` = glue) so the crypto layer stays independently testable and
 auditable in isolation from the networking layer.
 
+### `src/tui/`
+
+A split-pane terminal UI — status bar (own fingerprint, listen state, peer
+count), a live peer sidebar, a scrollable color-coded event log, and a
+single-line command input — built on [FTXUI](https://github.com/ArthurSonzogni/FTXUI)
+(`app.hpp`/`app.cpp` for all UI state/rendering/command parsing,
+`main.cpp` for the thin entry point that wires `SessionManager` to it).
+Confirms the design bet `rootless_core` already made: this frontend
+touches none of `crypto/`, `net/`, or `core/` — it's purely a second
+consumer of `SessionManager`'s existing public API, same as `main.cpp`.
+
+**Why FTXUI over hand-rolled ANSI or ncurses.** ncurses is POSIX-only and
+would need a PDCurses-style shim to run on Windows, cutting directly
+against "runs on anything with a terminal, pretty much" for a project that
+already targets Windows/macOS/Linux from one codebase. FTXUI is
+MIT-licensed, genuinely cross-platform (confirmed, not assumed — Linux/
+macOS primary, Windows, even WebAssembly), and gets panes/borders/color
+declaratively (`vbox`/`hbox`/`window`/`color`/`bgcolor`) without writing
+any custom terminal-rendering code — the "pretty but not heavy" brief,
+concretely.
+
+**Dependency wiring — a deliberate deviation from this project's usual
+pkg-config-fallback pattern, and why.** FTXUI has no pkg-config module, so
+unlike libsodium/liblzma above, the non-vcpkg fallback here is CMake
+`FetchContent` (build from source, pinned to a tagged release —
+`v7.0.0`, bump deliberately) rather than pkg-config: `find_package(ftxui
+CONFIG QUIET)` first, `FetchContent` only if that fails. Listed in
+`vcpkg.json` like the other three dependencies, so a manifest-mode vcpkg
+build gets it automatically — confirmed in practice: it resolved via
+vcpkg on first build here with zero manual steps.
+
+**Thread-safety design — read this before adding any new callback-driven
+UI update.** `SessionManager`'s callbacks fire "from whichever thread the
+event happens on" (its own doc comment) — the accept thread, any peer's
+reader thread, or the calling thread for synchronous failures. `App`
+itself has **no mutex** and is only ever safe to touch from FTXUI's UI
+thread; the bridge is `main.cpp`, which wraps every callback body in
+`screen.Post(...)` (FTXUI's documented thread-safe way to marshal a
+callable onto the UI thread) followed by `screen.PostEvent(Event::Custom)`
+to force the redraw. This is simpler than `src/main.cpp`'s REPL, which
+needs a hand-rolled `g_stdout_mutex` around every print — here, nothing
+outside the UI thread ever touches `App`'s state directly, so there's
+nothing to lock.
+
+**Command surface**: identical vocabulary to the REPL (`/listen`,
+`/listen-local`, `/connect`, `/connect-local`, `/who`, `/disconnect`,
+`/safetynumber`, `/help`, `/quit`, plain text), reimplemented fresh in
+`App::submit_line()` rather than shared with `main.cpp` — the REPL's
+dispatch is a small inline `if`/`else if` chain inside its own loop, not a
+reusable function, and refactoring a working, tested file just to share
+~40 lines wasn't worth the churn. `main.cpp` (the REPL) is untouched.
+**Plus `/sendfile <path>`**, since this is the first frontend built with
+file transfer in mind — the REPL still doesn't have it (see its own
+"not yet wired up" note above). The safety-number verification reminder
+(the same fixed string `SessionManager` already emits on every connect)
+gets its own highlight color instead of blending in with ordinary status
+lines — a real fix for something the plain-text REPL can't do anything
+about, not just decoration.
+
+**RAM-only: persists nothing, deliberately.** No window/pane-size,
+last-used-host, or theme persistence in this version, even though
+CLAUDE.md's frontend rule above would technically permit that category of
+cosmetic state — keeping scope down ("not heavy") took priority. The
+in-memory event log is bounded (`kMaxLogEntries`, 2000, oldest evicted —
+same cap-and-discard discipline as e.g. `kMaxCachedSkippedKeys`), living
+only for the process's lifetime, same as the REPL's terminal scrollback
+today.
+
+**Verified end-to-end**, not just built: two real `rootless_tui`
+processes driven over actual pseudo-terminals (`/listen-local` /
+`/connect-local`), confirming the peer sidebar updates live, chat renders
+correctly in both directions, the safety-number reminder gets its
+distinct color, `/sendfile` produces a real file on the receiving side
+with the path-traversal-safe collision-avoidance logic from
+`file_transfer.hpp` correctly kicking in on a rerun, and `/quit` exits
+cleanly on both sides. Not part of the automated `ctest` suite (driving a
+real full-screen terminal UI needs a pty, not something worth wiring into
+CI for this project's size) — re-verify by hand after any change to
+`src/tui/` the way `net/`'s real-Tor exercises are re-verified by hand.
+
 ## Future: self-distribution and trust bootstrapping (concept, not implemented)
 
 An idea worth preserving for whenever a release/distribution mechanism gets
@@ -906,46 +988,26 @@ stock Android) changes the calculus in a few concrete ways:
   repo, and F-Droid requires an OSI-approved FOSS license to be eligible at
   all. Needed before this is a real target, not just a nice-to-have.
 
-## Future: frontend clients — TUI and GUI (concept, not implemented)
+## Future: GUI frontend (concept, not implemented)
 
-Two more frontends are worth planning for eventually, alongside the
-existing terminal REPL and the Android port above: a proper **TUI**
-(built to run wherever a terminal exists — SSH sessions, a VM console,
-old hardware) and a lightweight **GUI** for people who'd rather not use a
-terminal at all. Both pay off the same design decision the REPL already
-benefits from: `rootless_core` is a separate static library
-(`CMakeLists.txt`) specifically so a new frontend is just another
-executable target linking it, same as `rootless` does today — no changes
-to `crypto/`, `net/`, or `core/` needed for either.
+A lightweight GUI for people who'd rather not use a terminal at all — the
+TUI (`src/tui/`, implemented, see Architecture above) already covers
+"runs wherever a terminal exists." Same design decision pays off again
+here: `rootless_core` is a separate static library specifically so this
+is just another executable target linking it, same as `rootless` and
+`rootless_tui` do today — no changes to `crypto/`, `net/`, or `core/`
+needed.
 
-**The one rule that must survive regardless of which toolkit either ends
-up using** — the same RAM-only constraint already listed under "What this
-is," restated here because a UI is exactly where it's most tempting to
-quietly break: cosmetic, local-only state is fine to persist (window
-size/position, theme, font size, panel layout, notification sound
-preference, last-used host/port for local testing) — none of it reveals
-who you talked to or what was said. What must never persist, in either
-frontend, no matter how natural it feels in GUI/TUI-land: identity keys,
-ratchet/session state, message content or history, peer
-fingerprints/safety numbers, and room membership (the current
-connected-peers list from `SessionManager`). No "recent contacts," no
-chat history, no membership list — these are exactly the features a UI
-naturally wants to add for convenience, and exactly the ones that would
-undo the whole RAM-only guarantee.
-
-- **TUI.** `src/main.cpp`'s current REPL already satisfies "runs anywhere
-  a terminal exists" in spirit — plain stdin/stdout, zero extra runtime
-  dependency. The real work is upgrading that into an actual split-pane
-  terminal UI (a message-history pane, an input line, a status bar)
-  without losing that portability. Two realistic paths when this gets
-  built: hand-rolled ANSI escape sequences (zero new dependency, most
-  universally portable, but more manual work for panes/scrolling/redraw),
-  or a small cross-platform C++ TUI library such as FTXUI (C++17,
-  MIT-licensed, genuinely cross-platform including Windows). Specifically
-  avoid reaching for ncurses out of habit — it's POSIX-only and would need
-  a PDCurses-style shim on Windows, which cuts directly against "runs on
-  anything" for a project that already targets Windows/macOS/Linux from
-  one codebase.
+**The same RAM-only rule already stated for the TUI applies here
+unchanged** — restated because a UI is exactly where it's most tempting
+to quietly break it: cosmetic, local-only state is fine to persist
+(window size/position, theme, font size, panel layout, notification
+sound preference, last-used host/port for local testing) — none of it
+reveals who you talked to or what was said. What must never persist, no
+matter how natural it feels in GUI-land: identity keys, ratchet/session
+state, message content or history, peer fingerprints/safety numbers, and
+room membership (the current connected-peers list from `SessionManager`).
+No "recent contacts," no chat history, no membership list.
 
 - **GUI.** The brief is "lightweight" and "more approachable for
   non-technical users" without compromising anything — those two pull in
@@ -979,8 +1041,19 @@ undo the whole RAM-only guarantee.
   packaging paths available. Chosen over zstd specifically for
   ratio over speed, given this project's Tor-routed traffic — see
   `compression.{hpp,cpp}`'s entry above for the full reasoning.
-- Prefer libsodium/liboqs/liblzma primitives over adding further
-  dependencies. A new dependency here is a larger decision than usual — it
-  expands the audited surface of a tool whose entire value proposition is
-  not leaking anything.
+- **FTXUI** (`src/tui/`) — resolved via `find_package(ftxui CONFIG QUIET)`
+  (vcpkg; also listed in `vcpkg.json`) with a CMake `FetchContent`
+  fallback pinned to `v7.0.0`, not pkg-config — FTXUI doesn't ship a
+  pkg-config module, so this is a deliberately different fallback
+  mechanism from libsodium/liblzma's, aimed at the same goal (don't
+  hard-require vcpkg). This is UI tooling linked only into `rootless_tui`,
+  not crypto surface linked into `rootless_core` — the "larger decision"
+  caution below is about primitives that touch key material or message
+  confidentiality, which this doesn't.
+- Prefer libsodium/liboqs/liblzma primitives over adding further crypto
+  dependencies specifically. A new *crypto* dependency here is a larger
+  decision than usual — it expands the audited surface of a tool whose
+  entire value proposition is not leaking anything. (UI/tooling
+  dependencies for a frontend, like FTXUI, aren't held to this same bar —
+  they never touch key material.)
 - Tor is a runtime dependency (external process), never a linked library.

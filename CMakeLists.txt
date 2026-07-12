@@ -40,6 +40,22 @@ else()
     set(LZMA_TARGET PkgConfig::LZMA)
 endif()
 
+# FTXUI for the TUI frontend (src/tui/) — cross-platform terminal UI,
+# deliberately not ncurses (POSIX-only, would need a PDCurses-style shim on
+# Windows). Unlike libsodium/liboqs/liblzma above, FTXUI has no pkg-config
+# module, so the fallback here is CMake FetchContent (build from source)
+# rather than pkg-config — same goal (don't hard-require vcpkg), different
+# mechanism because that's what's actually available for this library.
+find_package(ftxui CONFIG QUIET)
+if(NOT ftxui_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(ftxui
+        GIT_REPOSITORY https://github.com/ArthurSonzogni/FTXUI.git
+        GIT_TAG v7.0.0 # pin a tagged release; bump deliberately, don't float on main
+    )
+    FetchContent_MakeAvailable(ftxui)
+endif()
+
 find_package(Threads REQUIRED)
 
 add_library(rootless_core
@@ -76,6 +92,9 @@ endif()
 
 add_executable(rootless src/main.cpp)
 target_link_libraries(rootless PRIVATE rootless_core)
+
+add_executable(rootless_tui src/tui/main.cpp src/tui/app.cpp)
+target_link_libraries(rootless_tui PRIVATE rootless_core ftxui::component ftxui::dom ftxui::screen)
 
 enable_testing()
 add_subdirectory(tests)
