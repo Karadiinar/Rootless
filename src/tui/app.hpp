@@ -79,6 +79,17 @@ public:
     // App itself free of any dependency on core::TorLifecycle.
     void set_tor_launch_callback(std::function<void()> callback);
 
+    // Fired on `/sendfile <path>` with the parsed path. main.cpp owns the
+    // background thread that actually calls SessionManager::send_file()
+    // on it — a (potentially large, multi-chunk) blocking network
+    // operation that must not run on the UI thread, same reasoning as
+    // set_tor_launch_callback() above. Unlike Tor launch, this can fire
+    // more than once concurrently (SessionManager's own send_file()
+    // already tolerates concurrent calls — see its FileChunkEnvelope
+    // transfer_id doc comment), so main.cpp doesn't need to guard against
+    // overlapping calls the way it does for Tor's single ensure_running().
+    void set_file_send_callback(std::function<void(const std::string& path)> callback);
+
 private:
     void submit_line(const std::string& line);
     void push_help();
@@ -128,6 +139,10 @@ private:
     // fired on 'T' — see set_tor_status()/set_tor_launch_callback() above.
     std::string tor_status_text_ = "Tor: not detected — press T to launch";
     std::function<void()> tor_launch_callback_;
+
+    // Fired from submit_line()'s /sendfile branch — see
+    // set_file_send_callback() above.
+    std::function<void(const std::string&)> file_send_callback_;
 
     // Screen navigation — matches the Screen enum's ordinals.
     int active_screen_ = static_cast<int>(Screen::MainMenu);

@@ -81,6 +81,10 @@ void App::set_tor_status(std::string text) { tor_status_text_ = std::move(text);
 
 void App::set_tor_launch_callback(std::function<void()> callback) { tor_launch_callback_ = std::move(callback); }
 
+void App::set_file_send_callback(std::function<void(const std::string&)> callback) {
+    file_send_callback_ = std::move(callback);
+}
+
 ftxui::Color App::tor_status_color() const {
     using ftxui::Color;
     // Same substring-match idiom push_status() already uses to spot the
@@ -209,9 +213,17 @@ void App::submit_line(const std::string& line) {
             iss >> path;
             if (path.empty()) {
                 push_log(LogKind::Error, "usage: /sendfile <path>");
+            } else if (file_send_callback_) {
+                // The actual send runs on a background thread owned by
+                // main.cpp (see set_file_send_callback()'s doc comment) —
+                // a multi-chunk transfer blocking this UI thread would
+                // freeze the whole app for however long it takes. This
+                // immediate line is the only feedback until that thread
+                // reports success/failure of its own.
+                push_log(LogKind::FileEvent, "sending file: " + path + "...");
+                file_send_callback_(path);
             } else {
-                manager_.send_file(path);
-                push_log(LogKind::FileEvent, "sent file: " + path);
+                push_log(LogKind::Error, "file sending is not available");
             }
         } else {
             push_log(LogKind::Error, "unknown command: " + command + " (try /help)");

@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 // Entry point for the TUI frontend — kept thin by design, same philosophy
 // as src/main.cpp's REPL: all state/behavior lives in rootless::tui::App
@@ -101,10 +102,41 @@ int main() {
         });
     });
 
+    // SessionManager::send_file() blocks its calling thread for an entire
+    // (potentially multi-chunk) transfer, so /sendfile can't call it
+    // directly from submit_line() the way it used to — that ran on the UI
+    // thread and froze rendering/input for the whole transfer. Each
+    // invocation gets its own tracked (never detached, same lesson as
+    // tor_thread above) thread rather than a single reusable one: unlike
+    // Tor's single ensure_running() resource, SessionManager::send_file()
+    // already tolerates concurrent calls (see its own doc comment on
+    // FileChunkEnvelope::transfer_id), so there's no need to guard against
+    // or serialize overlapping /sendfile invocations here.
+    std::vector<std::thread> file_send_threads;
+    app.set_file_send_callback([&](const std::string& path) {
+        file_send_threads.emplace_back([&screen, &app, &manager, path] {
+            try {
+                manager.send_file(path);
+                screen.Post([&app, path] { app.push_log(rootless::tui::LogKind::FileEvent, "sent file: " + path); });
+            } catch (const std::exception& e) {
+                std::string message = e.what();
+                screen.Post([&app, path, message] {
+                    app.push_log(rootless::tui::LogKind::Error, "failed to send '" + path + "': " + message);
+                });
+            }
+            screen.PostEvent(ftxui::Event::Custom);
+        });
+    });
+
     screen.Loop(app.component());
 
     if (tor_thread.joinable()) {
         tor_thread.join();
+    }
+    for (std::thread& file_send_thread : file_send_threads) {
+        if (file_send_thread.joinable()) {
+            file_send_thread.join();
+        }
     }
 
     return 0;

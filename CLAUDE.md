@@ -995,6 +995,35 @@ its own highlight color instead of blending in with ordinary status
 lines — a real fix for something the plain-text REPL can't do anything
 about, not just decoration.
 
+**Real bug, now fixed — read this before calling any blocking
+`SessionManager` method directly from `submit_line()`.** `/sendfile`
+originally called `manager_.send_file(path)` straight inside
+`submit_line()`, which runs synchronously on FTXUI's UI thread — fine for
+every other command here (a quick connect/handshake or a single encrypted
+message), but `send_file()` blocks its caller for an entire, potentially
+multi-chunk transfer. Sending anything but a tiny test file froze the
+whole TUI — no rendering, no input — for the transfer's full duration,
+confirmed by hand: a 100+ MB transfer that took several seconds left the
+UI completely unresponsive that whole time. The fix mirrors the Tor-launch
+pattern below exactly: `App::set_file_send_callback()` (matching
+`set_tor_launch_callback()`'s indirection — `App` never calls
+`SessionManager::send_file()` itself) fires from `submit_line()`, and
+`src/tui/main.cpp` runs the actual `send_file()` call on its own tracked
+(never detached) thread, reporting `"sent file: ..."` or a failure back
+through `screen.Post()` once it's done. Unlike the single `tor_thread`,
+these threads aren't reused or guarded against overlap — `send_file()`
+already tolerates concurrent calls (see `SessionManager`'s own
+`FileChunkEnvelope::transfer_id` doc comment), so each `/sendfile`
+invocation gets its own thread, all collected in one `file_send_threads`
+vector and joined after `screen.Loop()` returns, same as `tor_thread`.
+Verified by hand, not just by inspection: driving two real
+`rootless_tui` processes over actual pseudo-terminals, sending a 103 MB
+file and — with no delay — immediately typing an ordinary chat message
+right after triggering the send. The chat message reached the other side
+in ~0.1 seconds, long before the multi-second transfer finished (which
+also completed correctly, byte-for-byte identical) — proof the UI thread
+was never blocked, not just that the code compiles.
+
 **Tor lifecycle, main-menu level rather than a slash command.** Unlike
 every other command above, Tor setup isn't a `submit_line()` branch — it's
 a persistent status line above the main-menu banner (`"Tor: not
