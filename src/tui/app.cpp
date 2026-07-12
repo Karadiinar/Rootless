@@ -8,11 +8,23 @@
 #include <algorithm>
 #include <cstdint>
 #include <sstream>
-#include <stdexcept>
+#include <string>
 
 namespace rootless::tui {
 
 namespace {
+
+// A single swappable constant -- the "spot for ASCII art" is just this
+// string. render_banner() splits it on '\n' and renders one text()
+// element per line, so it doesn't care about the art's exact content or
+// dimensions; drop in different art here without touching anything else.
+// Raw string literal specifically so the many backslashes below don't
+// need manual escaping.
+constexpr const char* kBanner = R"art( ____   ___   ___ _____ _     _____ ____ ____
+|  _ \ / _ \ / _ \_   _| |   | ____/ ___/ ___|
+| |_) | | | | | | || | | |   |  _| \___ \___ \
+|  _ <| |_| | |_| || | | |___| |___ ___) |__) |
+|_| \_\ \___/ \___/ |_| |_____|_____|____/____/)art";
 
 ftxui::Color color_for(LogKind kind) {
     using ftxui::Color;
@@ -234,7 +246,18 @@ ftxui::Element App::render_log_pane() const {
     return vbox(std::move(lines));
 }
 
-ftxui::Component App::component() {
+ftxui::Element App::render_banner() const {
+    using namespace ftxui;
+    Elements lines;
+    std::istringstream iss(kBanner);
+    std::string line;
+    while (std::getline(iss, line)) {
+        lines.push_back(text(line) | color(Color::Cyan) | bold);
+    }
+    return vbox(std::move(lines)) | center;
+}
+
+ftxui::Component App::build_chat_screen() {
     using namespace ftxui;
 
     InputOption input_option;
@@ -270,6 +293,324 @@ ftxui::Component App::component() {
             input_line,
         });
     });
+}
+
+void App::reset_host_setup() {
+    host_menu_selected_ = 0;
+    host_step_ = 0;
+    host_port_input_.clear();
+    host_setup_error_.clear();
+}
+
+void App::reset_client_setup() {
+    client_menu_selected_ = 0;
+    client_step_ = 0;
+    client_address_input_.clear();
+    client_host_input_.clear();
+    client_port_input_.clear();
+    client_setup_error_.clear();
+}
+
+// Onboarding only, not a runtime restriction: this screen just picks
+// which of the two setup screens gets you into a room fastest. Once on
+// the chat screen (build_chat_screen()), the full command set is
+// available no matter which path was taken to get there -- a peer
+// reached via "host a room" can still /connect out, one reached via
+// "client mode" can still /listen for more incoming connections. There's
+// no real client/server split in SessionManager to enforce here, so this
+// menu doesn't invent one.
+ftxui::Component App::build_main_menu() {
+    using namespace ftxui;
+
+    auto activate = [this] {
+        if (main_menu_selected_ == 0) {
+            reset_client_setup();
+            active_screen_ = static_cast<int>(Screen::ClientSetup);
+        } else if (main_menu_selected_ == 1) {
+            reset_host_setup();
+            active_screen_ = static_cast<int>(Screen::HostSetup);
+        } else if (exit_callback_) {
+            exit_callback_();
+        }
+    };
+
+    MenuOption option;
+    option.on_enter = activate;
+    Component menu = Menu(&main_menu_entries_, &main_menu_selected_, option);
+
+    Component with_shortcuts = CatchEvent(menu, [this, activate](Event event) {
+        if (event == Event::Character('1')) {
+            main_menu_selected_ = 0;
+            activate();
+            return true;
+        }
+        if (event == Event::Character('2')) {
+            main_menu_selected_ = 1;
+            activate();
+            return true;
+        }
+        if (event == Event::Character('3')) {
+            main_menu_selected_ = 2;
+            activate();
+            return true;
+        }
+        return false;
+    });
+
+    return Renderer(with_shortcuts, [this, with_shortcuts] {
+        return vbox({
+                   render_banner(),
+                   text(""),
+                   text("Rootless — decentralized encrypted chat") | bold | center,
+                   text(""),
+                   with_shortcuts->Render(),
+                   text(""),
+                   text("(arrow keys + Enter, or press 1/2/3)") | dim | center,
+               }) |
+               center;
+    });
+}
+
+ftxui::Component App::build_host_setup() {
+    using namespace ftxui;
+
+    auto try_listen_tor = [this] {
+        try {
+            std::string onion = manager_.start_listening_via_tor();
+            listen_status_ = onion + ".onion";
+            push_log(LogKind::Status, "listening at " + onion + ".onion — share this with a peer");
+            host_setup_error_.clear();
+            active_screen_ = static_cast<int>(Screen::Chat);
+        } catch (const std::exception& e) {
+            host_setup_error_ = std::string("error: ") + e.what();
+        }
+    };
+
+    auto try_listen_local = [this] {
+        std::uint16_t port = 0;
+        try {
+            port = static_cast<std::uint16_t>(std::stoi(host_port_input_));
+        } catch (const std::exception&) {
+            port = 0;
+        }
+        if (port == 0) {
+            host_setup_error_ = "enter a valid port number";
+            return;
+        }
+        try {
+            manager_.start_listening_locally(port);
+            listen_status_ = "127.0.0.1:" + std::to_string(port);
+            push_log(LogKind::Status, "listening locally on 127.0.0.1:" + std::to_string(port));
+            host_setup_error_.clear();
+            active_screen_ = static_cast<int>(Screen::Chat);
+        } catch (const std::exception& e) {
+            host_setup_error_ = std::string("error: ") + e.what();
+        }
+    };
+
+    auto activate_menu = [this, try_listen_tor] {
+        if (host_menu_selected_ == 0) {
+            try_listen_tor();
+        } else if (host_menu_selected_ == 1) {
+            host_step_ = 1;
+            host_setup_error_.clear();
+        } else {
+            active_screen_ = static_cast<int>(Screen::MainMenu);
+        }
+    };
+
+    MenuOption option;
+    option.on_enter = activate_menu;
+    Component menu = Menu(&host_menu_entries_, &host_menu_selected_, option);
+    Component menu_with_shortcuts = CatchEvent(menu, [this, activate_menu](Event event) {
+        if (event == Event::Character('1')) {
+            host_menu_selected_ = 0;
+            activate_menu();
+            return true;
+        }
+        if (event == Event::Character('2')) {
+            host_menu_selected_ = 1;
+            activate_menu();
+            return true;
+        }
+        if (event == Event::Character('3')) {
+            host_menu_selected_ = 2;
+            activate_menu();
+            return true;
+        }
+        if (event == Event::Escape) {
+            active_screen_ = static_cast<int>(Screen::MainMenu);
+            return true;
+        }
+        return false;
+    });
+
+    InputOption port_input_option;
+    port_input_option.on_enter = try_listen_local;
+    Component port_input = Input(&host_port_input_, "port, e.g. 4242", port_input_option);
+    Component port_screen = Renderer(port_input, [port_input] {
+        return hbox({text("local port: "), port_input->Render()}) | border;
+    });
+    Component port_screen_with_escape = CatchEvent(port_screen, [this](Event event) {
+        if (event == Event::Escape) {
+            host_step_ = 0;
+            host_setup_error_.clear();
+            return true;
+        }
+        return false;
+    });
+
+    Component top = Container::Tab({menu_with_shortcuts, port_screen_with_escape}, &host_step_);
+
+    return Renderer(top, [this, top] {
+        Elements body = {
+            text("Host a room") | bold,
+            text(""),
+            top->Render(),
+        };
+        if (!host_setup_error_.empty()) {
+            body.push_back(text(""));
+            body.push_back(text(host_setup_error_) | color(Color::Red));
+        }
+        body.push_back(text(""));
+        body.push_back(text("(Esc to go back)") | dim);
+        return vbox(std::move(body)) | center;
+    });
+}
+
+ftxui::Component App::build_client_setup() {
+    using namespace ftxui;
+
+    auto try_connect_tor = [this] {
+        if (client_address_input_.empty()) {
+            client_setup_error_ = "enter an onion address";
+            return;
+        }
+        try {
+            manager_.connect_via_tor(client_address_input_);
+            client_setup_error_.clear();
+            active_screen_ = static_cast<int>(Screen::Chat);
+        } catch (const std::exception& e) {
+            client_setup_error_ = std::string("error: ") + e.what();
+        }
+    };
+
+    auto try_connect_local = [this] {
+        std::uint16_t port = 0;
+        try {
+            port = static_cast<std::uint16_t>(std::stoi(client_port_input_));
+        } catch (const std::exception&) {
+            port = 0;
+        }
+        if (client_host_input_.empty() || port == 0) {
+            client_setup_error_ = "enter a host and a valid port number";
+            return;
+        }
+        try {
+            manager_.connect_locally(client_host_input_, port);
+            client_setup_error_.clear();
+            active_screen_ = static_cast<int>(Screen::Chat);
+        } catch (const std::exception& e) {
+            client_setup_error_ = std::string("error: ") + e.what();
+        }
+    };
+
+    auto activate_menu = [this] {
+        if (client_menu_selected_ == 0 || client_menu_selected_ == 1) {
+            client_step_ = 1;
+            client_setup_error_.clear();
+        } else {
+            active_screen_ = static_cast<int>(Screen::MainMenu);
+        }
+    };
+
+    MenuOption option;
+    option.on_enter = activate_menu;
+    Component menu = Menu(&client_menu_entries_, &client_menu_selected_, option);
+    Component menu_with_shortcuts = CatchEvent(menu, [this, activate_menu](Event event) {
+        if (event == Event::Character('1')) {
+            client_menu_selected_ = 0;
+            activate_menu();
+            return true;
+        }
+        if (event == Event::Character('2')) {
+            client_menu_selected_ = 1;
+            activate_menu();
+            return true;
+        }
+        if (event == Event::Character('3')) {
+            client_menu_selected_ = 2;
+            activate_menu();
+            return true;
+        }
+        if (event == Event::Escape) {
+            active_screen_ = static_cast<int>(Screen::MainMenu);
+            return true;
+        }
+        return false;
+    });
+
+    InputOption address_option;
+    address_option.on_enter = try_connect_tor;
+    Component address_input = Input(&client_address_input_, "onion address (without .onion)", address_option);
+    Component address_screen = Renderer(address_input, [address_input] {
+        return hbox({text("onion address: "), address_input->Render()}) | border;
+    });
+
+    InputOption host_option;
+    host_option.on_enter = try_connect_local;
+    Component host_input = Input(&client_host_input_, "host, e.g. 127.0.0.1", host_option);
+
+    InputOption port_option;
+    port_option.on_enter = try_connect_local;
+    Component port_input = Input(&client_port_input_, "port, e.g. 4242", port_option);
+
+    Component host_port_group = Container::Vertical({host_input, port_input});
+    Component host_port_screen = Renderer(host_port_group, [host_input, port_input] {
+        return vbox({
+                   hbox({text("host: "), host_input->Render()}),
+                   hbox({text("port: "), port_input->Render()}),
+               }) |
+               border;
+    });
+
+    Component input_step = Container::Tab({address_screen, host_port_screen}, &client_menu_selected_);
+    Component input_step_with_escape = CatchEvent(input_step, [this](Event event) {
+        if (event == Event::Escape) {
+            client_step_ = 0;
+            client_setup_error_.clear();
+            return true;
+        }
+        return false;
+    });
+
+    Component top = Container::Tab({menu_with_shortcuts, input_step_with_escape}, &client_step_);
+
+    return Renderer(top, [this, top] {
+        Elements body = {
+            text("Client mode") | bold,
+            text(""),
+            top->Render(),
+        };
+        if (!client_setup_error_.empty()) {
+            body.push_back(text(""));
+            body.push_back(text(client_setup_error_) | color(Color::Red));
+        }
+        body.push_back(text(""));
+        body.push_back(text("(Esc to go back)") | dim);
+        return vbox(std::move(body)) | center;
+    });
+}
+
+ftxui::Component App::component() {
+    using namespace ftxui;
+
+    Component main_menu = build_main_menu();
+    Component host_setup = build_host_setup();
+    Component client_setup = build_client_setup();
+    Component chat = build_chat_screen();
+
+    return Container::Tab({main_menu, host_setup, client_setup, chat}, &active_screen_);
 }
 
 } // namespace rootless::tui

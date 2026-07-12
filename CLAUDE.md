@@ -839,6 +839,40 @@ gets its own highlight color instead of blending in with ordinary status
 lines — a real fix for something the plain-text REPL can't do anything
 about, not just decoration.
 
+**Main menu (implemented) — client mode / host a room / exit.** The app
+no longer drops straight into the chat screen: it opens on a main menu
+(an ASCII art banner — a single swappable string constant, `kBanner` — over
+an `ftxui::Menu`, navigable by arrow+Enter or direct `1`/`2`/`3` keys) with
+three choices. **This is an onboarding flow, not a runtime client/server
+split — there isn't one to enforce.** `SessionManager` has no host/client
+distinction; `start_listening_*()` and `connect_*()` are just two ways any
+peer can establish a session, and nothing stops one peer from doing both.
+The menu only picks which one happens *first*, to get a new user into a
+room without already knowing the slash-command vocabulary:
+- **Client mode** and **Host a room** each open a small setup screen
+  (`App::build_client_setup()` / `build_host_setup()`) that asks Tor vs.
+  local — mirroring the existing command pairs (`/connect` vs.
+  `/connect-local`, `/listen` vs. `/listen-local`) exactly — collects
+  whatever's needed (an onion address; or a host+port; or, for hosting via
+  Tor, nothing further at all), and calls straight into the same
+  `SessionManager` methods `submit_line()` already calls. A failure shows
+  inline on the setup screen (`host_setup_error_`/`client_setup_error_`)
+  so the user can retry or back out, rather than being dropped into an
+  empty chat screen — only success advances to Chat. `Esc` steps back one
+  level at a time (input step → sub-menu → main menu); there's no "back to
+  menu" from Chat itself, `/quit` is still the only exit once there.
+- **Once on the chat screen, every command is available regardless of
+  which menu path was taken to get there** — confirmed, not just claimed:
+  a session reached via "host a room" can still `/connect` out, one
+  reached via "client mode" can still `/listen-local`. Don't add a guard
+  that restricts commands based on entry path; that would be inventing a
+  restriction the mesh architecture doesn't have, contradicting this
+  section's own reasoning above.
+- All four screens (`MainMenu`/`HostSetup`/`ClientSetup`/`Chat`) are
+  composed via `ftxui::Container::Tab`, switched by a single `int
+  active_screen_` — the previous chat-only `component()` body is now
+  `build_chat_screen()`, relocated verbatim, not modified.
+
 **RAM-only: persists nothing, deliberately.** No window/pane-size,
 last-used-host, or theme persistence in this version, even though
 CLAUDE.md's frontend rule above would technically permit that category of
@@ -848,17 +882,25 @@ same cap-and-discard discipline as e.g. `kMaxCachedSkippedKeys`), living
 only for the process's lifetime, same as the REPL's terminal scrollback
 today.
 
-**Verified end-to-end**, not just built: two real `rootless_tui`
-processes driven over actual pseudo-terminals (`/listen-local` /
-`/connect-local`), confirming the peer sidebar updates live, chat renders
-correctly in both directions, the safety-number reminder gets its
-distinct color, `/sendfile` produces a real file on the receiving side
-with the path-traversal-safe collision-avoidance logic from
-`file_transfer.hpp` correctly kicking in on a rerun, and `/quit` exits
-cleanly on both sides. Not part of the automated `ctest` suite (driving a
-real full-screen terminal UI needs a pty, not something worth wiring into
-CI for this project's size) — re-verify by hand after any change to
-`src/tui/` the way `net/`'s real-Tor exercises are re-verified by hand.
+**Verified end-to-end**, not just built: real `rootless_tui` processes
+driven over actual pseudo-terminals, confirming — across both the direct
+command path and the main menu specifically — that the banner renders
+correctly aligned, arrow+Enter and number-key menu navigation both work,
+`Host a room` → local and `Client mode` → local each reach the chat screen
+and connect the two sides (peer sidebar updates live), a bad connect
+attempt shows its error inline on the setup screen rather than dropping
+into an empty chat, `Esc` correctly steps back one menu level at a time,
+chat renders correctly in both directions with the safety-number reminder
+in its distinct color, `/sendfile` produces a real file on the receiving
+side (path-traversal-safe collision-avoidance from `file_transfer.hpp`
+correctly kicking in on a rerun), commands from "the other" entry path
+work fine once in Chat (the onboarding-only claim above, actually
+exercised, not just asserted), and `/quit` (or Esc-back-to-menu-then-Exit,
+from a setup screen) exits cleanly. Not part of the automated `ctest`
+suite (driving a real full-screen terminal UI needs a pty, not something
+worth wiring into CI for this project's size) — re-verify by hand after
+any change to `src/tui/` the way `net/`'s real-Tor exercises are
+re-verified by hand.
 
 ## Future: self-distribution and trust bootstrapping (concept, not implemented)
 

@@ -7,12 +7,22 @@
 #include <deque>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace rootless::tui {
 
 // What kind of event a log line represents, purely for color-coding in
 // render_log_pane() — has no bearing on SessionManager semantics.
 enum class LogKind { Outgoing, Incoming, Status, Error, SafetyReminder, FileEvent };
+
+// The four top-level screens, composed via ftxui::Container::Tab and
+// switched by changing active_screen_ (int, matching these ordinals —
+// Tab wants an int* rather than an enum*). MainMenu/HostSetup/ClientSetup
+// exist purely to get the user into a room quickly; once on Chat, the
+// full command set is available regardless of which path was taken to
+// get there — there is no runtime client/server split to enforce, only
+// an onboarding flow (see app.cpp's build_main_menu() doc comment).
+enum class Screen { MainMenu = 0, HostSetup = 1, ClientSetup = 2, Chat = 3 };
 
 // Owns all TUI-visible state and the FTXUI component tree for one running
 // session. Does not own the SessionManager (main.cpp does, so it can wire
@@ -59,6 +69,22 @@ private:
     ftxui::Element render_status_bar() const;
     ftxui::Element render_sidebar() const;
     ftxui::Element render_log_pane() const;
+    ftxui::Element render_banner() const;
+
+    // One build_*_screen() per Screen value, composed into a
+    // ftxui::Container::Tab in component(). Each returns a fully-formed
+    // Component (event handling + rendering) for that screen.
+    ftxui::Component build_main_menu();
+    ftxui::Component build_host_setup();
+    ftxui::Component build_client_setup();
+    ftxui::Component build_chat_screen();
+
+    // Resets a setup screen's transient sub-state (which step it's on,
+    // any typed-but-unsubmitted input, any prior error) — called when
+    // navigating into that screen from the main menu, so a stale attempt
+    // doesn't linger if the user backs out and re-enters later.
+    void reset_host_setup();
+    void reset_client_setup();
 
     struct LogEntry {
         LogKind kind;
@@ -79,6 +105,47 @@ private:
     std::string listen_status_; // empty == not listening
 
     std::function<void()> exit_callback_;
+
+    // Screen navigation — matches the Screen enum's ordinals.
+    int active_screen_ = static_cast<int>(Screen::MainMenu);
+
+    // Main menu.
+    std::vector<std::string> main_menu_entries_ = {
+        "1. Client mode  -- connect to someone",
+        "2. Host a room  -- accept connections",
+        "3. Exit",
+    };
+    int main_menu_selected_ = 0; // 0 = client, 1 = host, 2 = exit
+
+    // Host setup: a small Container::Tab of its own, host_step_ 0 = top
+    // menu (Tor / local / back), 1 = the port input (only reachable via
+    // "local" -- Tor listens immediately with no further input needed).
+    std::vector<std::string> host_menu_entries_ = {
+        "1. Real onion service (needs Tor running)",
+        "2. Local network (testing, no Tor)",
+        "3. Back to menu",
+    };
+    int host_menu_selected_ = 0; // 0 = Tor, 1 = local, 2 = back
+    int host_step_ = 0;
+    std::string host_port_input_;
+    std::string host_setup_error_;
+
+    // Client setup: same shape, client_step_ 0 = top menu, 1 = the input
+    // step -- which itself is a nested Container::Tab keyed by
+    // client_menu_selected_ (0 or 1 only, by construction: "back" never
+    // advances to client_step_ 1) switching between the address field
+    // (Tor) and the host+port fields (local).
+    std::vector<std::string> client_menu_entries_ = {
+        "1. Connect via Tor (onion address)",
+        "2. Connect locally (host + port, testing)",
+        "3. Back to menu",
+    };
+    int client_menu_selected_ = 0; // 0 = Tor, 1 = local, 2 = back
+    int client_step_ = 0;
+    std::string client_address_input_; // used when client_menu_selected_ == 0
+    std::string client_host_input_;    // used when client_menu_selected_ == 1
+    std::string client_port_input_;    // used when client_menu_selected_ == 1
+    std::string client_setup_error_;
 };
 
 } // namespace rootless::tui
