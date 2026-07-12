@@ -43,16 +43,22 @@ struct BootstrapStatus {
 // (a brute-force mitigation), so a guess-then-fallback design silently
 // breaks against any real Tor that doesn't accept the first guess.
 //
-// KNOWN GAP: only NULL authentication (an unauthenticated control port —
-// `CookieAuthentication 0` and no `HashedControlPassword` in torrc) and
-// basic cookie authentication (reading the cookie file Tor points us at
-// and echoing it back) are supported. Password authentication and the
-// SAFECOOKIE HMAC challenge-response — which additionally proves to *us*
-// that we're really talking to our own Tor process, not something that
-// stole the cookie file — are not implemented. Reading Tor's own
-// control-auth cookie file here is expected and doesn't conflict with
-// this project's "nothing persists" rule: that rule is about Rootless's
-// own keys and messages, not Tor's local IPC authentication.
+// Supports NULL authentication (an unauthenticated control port —
+// `CookieAuthentication 0` and no `HashedControlPassword` in torrc), basic
+// cookie authentication (reading the cookie file Tor points us at and
+// echoing it back), and SAFECOOKIE (a mutual HMAC-SHA256 challenge/
+// response that additionally proves to *us* that we're really talking to
+// our own Tor process, not something that merely obtained the cookie
+// bytes some other way — see tor_controller.cpp's authenticate() for the
+// exact exchange). authenticate() prefers SAFECOOKIE over plain COOKIE
+// whenever Tor offers both, which a real installation with the default
+// `CookieAuthentication 1` does. Reading Tor's own control-auth cookie
+// file here is expected and doesn't conflict with this project's
+// "nothing persists" rule: that rule is about Rootless's own keys and
+// messages, not Tor's local IPC authentication.
+//
+// KNOWN GAP: password authentication (`HashedControlPassword`) is not
+// implemented.
 class TorController {
 public:
     static TorController connect(const std::string& control_host = "127.0.0.1", std::uint16_t control_port = 9051);

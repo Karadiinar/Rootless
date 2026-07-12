@@ -265,12 +265,30 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   correctly parses a canned `PrivateKey=` reply line; `add_onion_with_key()`
   sends exactly `ADD_ONION <blob> Port=...` and parses `ServiceID=` as
   before.
+- `tor_controller_safecookie_auth_test` — the SAFECOOKIE path specifically,
+  same "distinct protocol path deserves its own test" precedent as
+  `tor_controller_cookie_auth_test`. Unlike that test, the fake server here
+  can't just accept anything: SAFECOOKIE's whole point is a mutual proof,
+  so the fake server independently computes a genuine `SERVERHASH`/
+  `SERVERNONCE` from the shared cookie via direct libsodium calls (not by
+  calling into `tor_controller.cpp`'s own helpers) and asserts the
+  client's resulting `AUTHENTICATE` hash matches exactly — proving the
+  production HMAC key/message order is actually correct, not just that
+  some hash was sent. A second case sends back a deliberately wrong
+  `SERVERHASH` (as an impersonator that doesn't hold the real cookie
+  would) and asserts `authenticate()` throws *and* that no `AUTHENTICATE`
+  line is ever sent afterward — the actual security property SAFECOOKIE
+  adds over plain COOKIE, not just that an exception happens to fire.
 
 These `net/` tests run against fake local servers, not real Tor (not
 installed in most dev/CI environments). They — and the full REPL — were
 additionally verified by hand against a real Tor instance (installed via
 `conda install -c conda-forge tor` into a throwaway env, full bootstrap):
-`authenticate()`/`add_onion()`/`del_onion()` over real cookie auth,
+`authenticate()`/`add_onion()`/`del_onion()` over real cookie auth (and,
+after the SAFECOOKIE change, re-confirmed against a fresh real Tor
+instance with the default `CookieAuthentication 1` — it reports
+`METHODS=COOKIE,SAFECOOKIE` and `authenticate()` completes successfully,
+picking SAFECOOKIE since that branch is checked before plain COOKIE),
 `connect_via_socks5()` proxying a real HTTP request, and finally two full
 `rootless` processes actually chatting through real onion services end to
 end (`/listen` on one, `/connect <onion-address>` on the other) — correct
@@ -549,13 +567,43 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   catch this class of bug, since guess-then-fallback and ask-first look
   identical when the guess happens to be right.
 
-  **Known gap:** only NULL and basic (non-SAFECOOKIE) cookie authentication
-  are supported; password auth and the SAFECOOKIE HMAC challenge-response
-  (which additionally proves *we're* talking to our own Tor process, not
-  something that stole the cookie file) are not implemented. Reading Tor's
-  own control-auth cookie file here is expected and doesn't conflict with
-  this project's "nothing persists" rule — that rule is about Rootless's
-  own keys and messages, not Tor's local IPC authentication.
+  **Also implemented: SAFECOOKIE authentication.** `authenticate()` now
+  supports Tor's SAFECOOKIE challenge-response, and prefers it over plain
+  COOKIE whenever Tor offers both (the usual case for a real installation
+  with the default `CookieAuthentication 1` — confirmed against a real Tor
+  instance, which reports `METHODS=COOKIE,SAFECOOKIE`). Plain COOKIE only
+  proves *we* can read a file Tor's own process wrote; it proves nothing
+  about who's on the other end of the control connection. SAFECOOKIE closes
+  that gap with a mutual HMAC-SHA256 exchange: a random 32-byte
+  `client_nonce` is sent via `AUTHCHALLENGE SAFECOOKIE <hex>`; Tor replies
+  with `SERVERHASH`/`SERVERNONCE`; the client recomputes
+  `HMAC-SHA256(key="Tor safe cookie authentication server-to-controller
+  hash", msg=cookie‖client_nonce‖server_nonce)` and compares it against
+  `SERVERHASH` with `sodium_memcmp` (constant-time — never a plain `==`
+  for a MAC comparison), throwing if it doesn't match *before* sending
+  anything back — this is the actual proof that Tor holds the cookie, the
+  property plain COOKIE can't offer. Only then does the client compute its
+  own hash with the mirrored key (`"...controller-to-server hash"`) and
+  send it as the `AUTHENTICATE` argument, same command every other auth
+  path already uses. The two key strings are 58 bytes each — longer than
+  `crypto_auth_hmacsha256_KEYBYTES` (32) — so this uses libsodium's
+  streaming `crypto_auth_hmacsha256_init/_update/_final` API (arbitrary-
+  length key, standard HMAC key-hashing done internally) rather than the
+  fixed-32-byte-key `crypto_auth_hmacsha256()` `crypto/kdf.cpp` uses
+  elsewhere; no new dependency. `authenticate()`'s signature is unchanged —
+  this is purely internal method negotiation, so no caller
+  (`SessionManager`, `TorLifecycle`) needed updating. Covered by
+  `tor_controller_safecookie_auth_test` (see the test list above): a happy
+  path where a fake server computes genuine values and the test itself
+  independently verifies the client's resulting hash, and a rejection path
+  proving a bad `SERVERHASH` makes the client abort *before* ever sending
+  `AUTHENTICATE`.
+
+  **Known gap:** password authentication (`HashedControlPassword`) is not
+  implemented. Reading Tor's own control-auth cookie file here (for either
+  COOKIE or SAFECOOKIE) is expected and doesn't conflict with this
+  project's "nothing persists" rule — that rule is about Rootless's own
+  keys and messages, not Tor's local IPC authentication.
 
   **Also implemented: `bootstrap_status()`/`signal_shutdown()`**, added
   for `core::TorLifecycle` (below) to drive a freshly-launched Tor process.

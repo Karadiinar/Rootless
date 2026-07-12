@@ -2,6 +2,7 @@
 
 #include <sodium.h>
 
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <fstream>
@@ -116,6 +117,77 @@ std::string join(const std::vector<std::string>& items) {
     return out;
 }
 
+std::vector<unsigned char> read_cookie_file(const std::string& path) {
+    std::ifstream cookie_file(path, std::ios::binary);
+    if (!cookie_file) {
+        throw std::runtime_error("could not open Tor's auth cookie file: " + path);
+    }
+    return std::vector<unsigned char>((std::istreambuf_iterator<char>(cookie_file)), std::istreambuf_iterator<char>());
+}
+
+std::string hex_encode(const std::vector<unsigned char>& bytes) {
+    std::vector<char> hex(bytes.size() * 2 + 1);
+    sodium_bin2hex(hex.data(), hex.size(), bytes.data(), bytes.size());
+    return std::string(hex.data());
+}
+
+std::vector<unsigned char> hex_decode(const std::string& hex) {
+    std::vector<unsigned char> bytes(hex.size() / 2);
+    std::size_t decoded_len = 0;
+    if (sodium_hex2bin(bytes.data(), bytes.size(), hex.data(), hex.size(), nullptr, &decoded_len, nullptr) != 0) {
+        throw std::runtime_error("malformed hex value from Tor control port: " + hex);
+    }
+    bytes.resize(decoded_len);
+    return bytes;
+}
+
+// HMAC-SHA256 with an arbitrary-length key, needed for SAFECOOKIE's
+// literal ASCII key strings ("Tor safe cookie authentication
+// server-to-controller hash" / "...controller-to-server hash"), which are
+// longer than crypto_auth_hmacsha256_KEYBYTES (32) — the fixed-key
+// crypto_auth_hmacsha256() that crypto/kdf.cpp uses elsewhere in this
+// codebase doesn't apply here. libsodium's streaming API performs the
+// standard HMAC key-hashing internally for any key length.
+std::array<unsigned char, 32> hmac_sha256(const std::string& key, const std::vector<unsigned char>& message) {
+    crypto_auth_hmacsha256_state state;
+    crypto_auth_hmacsha256_init(&state, reinterpret_cast<const unsigned char*>(key.data()), key.size());
+    crypto_auth_hmacsha256_update(&state, message.data(), message.size());
+    std::array<unsigned char, 32> out{};
+    crypto_auth_hmacsha256_final(&state, out.data());
+    return out;
+}
+
+struct AuthChallengeReply {
+    std::vector<unsigned char> server_hash;
+    std::vector<unsigned char> server_nonce;
+};
+
+// Parses "250 AUTHCHALLENGE SERVERHASH=<hex> SERVERNONCE=<hex>" — same
+// substring-scan idiom parse_protocol_info() uses above for
+// METHODS=/COOKIEFILE=.
+AuthChallengeReply parse_auth_challenge_reply(const ControlReply& reply) {
+    AuthChallengeReply parsed;
+    for (const auto& line : reply.lines) {
+        constexpr const char* kServerHashKey = "SERVERHASH=";
+        auto hash_pos = line.find(kServerHashKey);
+        if (hash_pos != std::string::npos) {
+            auto start = hash_pos + std::strlen(kServerHashKey);
+            auto end = line.find(' ', start);
+            std::string hash_hex = end == std::string::npos ? line.substr(start) : line.substr(start, end - start);
+            parsed.server_hash = hex_decode(hash_hex);
+        }
+        constexpr const char* kServerNonceKey = "SERVERNONCE=";
+        auto nonce_pos = line.find(kServerNonceKey);
+        if (nonce_pos != std::string::npos) {
+            auto start = nonce_pos + std::strlen(kServerNonceKey);
+            auto end = line.find(' ', start);
+            std::string nonce_hex = end == std::string::npos ? line.substr(start) : line.substr(start, end - start);
+            parsed.server_nonce = hex_decode(nonce_hex);
+        }
+    }
+    return parsed;
+}
+
 } // namespace
 
 TorController::TorController(TcpSocket socket) : socket_(std::move(socket)) {}
@@ -136,23 +208,55 @@ void TorController::authenticate() {
 
     if (offers_method(info, "NULL")) {
         send_command(socket_, "AUTHENTICATE");
+    } else if (offers_method(info, "SAFECOOKIE")) {
+        // Preferred over plain COOKIE when Tor offers both (the usual
+        // case for a real installation with CookieAuthentication 1):
+        // SAFECOOKIE additionally proves *Tor* knows the cookie before we
+        // ever send anything back, which plain COOKIE can't — see
+        // tor_controller.hpp's class doc comment for the full reasoning.
+        if (info.cookie_file.empty()) {
+            throw std::runtime_error("Tor offered SAFECOOKIE authentication but reported no COOKIEFILE");
+        }
+        std::vector<unsigned char> cookie = read_cookie_file(info.cookie_file);
+
+        std::array<unsigned char, 32> client_nonce{};
+        randombytes_buf(client_nonce.data(), client_nonce.size());
+        send_command(socket_, "AUTHCHALLENGE SAFECOOKIE " +
+                                  hex_encode(std::vector<unsigned char>(client_nonce.begin(), client_nonce.end())));
+        ControlReply challenge_reply = read_reply(socket_);
+        expect_ok(challenge_reply, "AUTHCHALLENGE");
+        AuthChallengeReply challenge = parse_auth_challenge_reply(challenge_reply);
+        if (challenge.server_hash.empty() || challenge.server_nonce.empty()) {
+            throw std::runtime_error("AUTHCHALLENGE succeeded but returned no SERVERHASH/SERVERNONCE");
+        }
+
+        std::vector<unsigned char> transcript = cookie;
+        transcript.insert(transcript.end(), client_nonce.begin(), client_nonce.end());
+        transcript.insert(transcript.end(), challenge.server_nonce.begin(), challenge.server_nonce.end());
+
+        std::array<unsigned char, 32> expected_server_hash =
+            hmac_sha256("Tor safe cookie authentication server-to-controller hash", transcript);
+        if (challenge.server_hash.size() != expected_server_hash.size() ||
+            sodium_memcmp(challenge.server_hash.data(), expected_server_hash.data(), expected_server_hash.size()) !=
+                0) {
+            throw std::runtime_error(
+                "Tor's SAFECOOKIE server hash did not match — refusing to authenticate "
+                "(this would mean the control port isn't backed by a process that actually holds the cookie)");
+        }
+
+        std::array<unsigned char, 32> client_hash =
+            hmac_sha256("Tor safe cookie authentication controller-to-server hash", transcript);
+        send_command(socket_, "AUTHENTICATE " +
+                                  hex_encode(std::vector<unsigned char>(client_hash.begin(), client_hash.end())));
     } else if (offers_method(info, "COOKIE")) {
         if (info.cookie_file.empty()) {
             throw std::runtime_error("Tor offered COOKIE authentication but reported no COOKIEFILE");
         }
-        std::ifstream cookie_file(info.cookie_file, std::ios::binary);
-        if (!cookie_file) {
-            throw std::runtime_error("could not open Tor's auth cookie file: " + info.cookie_file);
-        }
-        std::vector<unsigned char> cookie((std::istreambuf_iterator<char>(cookie_file)),
-                                          std::istreambuf_iterator<char>());
-
-        std::vector<char> hex(cookie.size() * 2 + 1);
-        sodium_bin2hex(hex.data(), hex.size(), cookie.data(), cookie.size());
-        send_command(socket_, "AUTHENTICATE " + std::string(hex.data()));
+        std::vector<unsigned char> cookie = read_cookie_file(info.cookie_file);
+        send_command(socket_, "AUTHENTICATE " + hex_encode(cookie));
     } else {
         throw std::runtime_error("Tor requires an authentication method this client doesn't support "
-                                 "(only NULL and basic COOKIE are implemented) — offered: " +
+                                 "(only NULL, SAFECOOKIE, and basic COOKIE are implemented) — offered: " +
                                  join(info.methods));
     }
 
