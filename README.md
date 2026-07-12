@@ -4,6 +4,19 @@ A decentralized, anonymous, fully encrypted chat client. No accounts, no
 servers, no history. Messages exist only in the RAM of the machines that are
 part of a conversation — close the app and they are gone.
 
+## Status
+
+Working: a hybrid post-quantum handshake + Double Ratchet session over real
+Tor onion services, multi-peer mesh chat (no server, no relay), file
+transfer (adaptive compression, chunked, over the same encrypted session),
+an IRC-style terminal REPL, and a split-pane TUI built on FTXUI — both
+driving the same core. Tor no longer has to be started by hand first:
+Rootless detects an already-running Tor or locates and launches one itself
+(`/tor start` in the REPL, `T` on the TUI's main menu).
+
+See `CLAUDE.md` for the full architecture, threat model, and what's still
+just a "planned"/"Future" concept vs. actually implemented.
+
 ## Design goals
 
 - **No central server.** Peers connect directly to each other; there is
@@ -15,6 +28,9 @@ part of a conversation — close the app and they are gone.
   including the developer, to decrypt a conversation after the fact.
 - **RAM-only.** No message, key, or identity is ever written to disk. All
   secrets live in locked, auto-wiped memory (see `src/crypto/secure_buffer.hpp`).
+  The one narrow, deliberate exception is file *content* during a transfer
+  (see `src/core/file_transfer.hpp`) — a file already exists on the
+  sender's disk and a received file's whole purpose is to be saved to disk.
 - **Cross-platform.** Windows, macOS, and Linux from the same C++ codebase.
 - **Deliberately paranoid crypto.** Latency doesn't matter for text and tiny
   images, so the crypto layer doesn't cut any corners: a hybrid classical +
@@ -23,27 +39,31 @@ part of a conversation — close the app and they are gone.
   cascade-encrypted through two independently-keyed ciphers plus padded to a
   fixed size bucket to blind traffic analysis. See `CLAUDE.md`.
 
-See `CLAUDE.md` for the full architecture and threat model.
-
 ## Prerequisites
 
 - CMake >= 3.20 and a C++20 compiler (GCC, Clang, or MSVC)
-- [libsodium](https://libsodium.org) and [liboqs](https://openquantumsafe.org)
-- A local Tor installation (for the onion-service transport layer — not yet
-  wired up, see `CLAUDE.md`)
+- [libsodium](https://libsodium.org), [liboqs](https://openquantumsafe.org),
+  and [liblzma](https://tukaani.org/xz/) (file-transfer compression)
+- [FTXUI](https://github.com/ArthurSonzogni/FTXUI) for the TUI frontend
+  (`rootless_tui`) — fetched and built automatically if not already
+  installed, no manual step needed
+- A local Tor install for the real onion-service transport (not needed for
+  local-network testing, see below) — Rootless can detect or launch it
+  for you, it no longer has to be started by hand first
 
-### Getting libsodium and liboqs
+### Getting libsodium, liboqs, and liblzma
 
 **Windows (recommended path for everything, works the same on Mac/Linux):**
 via [vcpkg](https://vcpkg.io) in manifest mode — no manual install needed,
-CMake picks up both dependencies automatically as long as you pass vcpkg's
-toolchain file (see below).
+CMake picks up all three dependencies automatically as long as you pass
+vcpkg's toolchain file (see below).
 
-**macOS/Linux without vcpkg:** libsodium is available from most system
-package managers (`brew install libsodium`, `apt install libsodium-dev`,
-`emerge dev-libs/libsodium`, ...), picked up via `pkg-config`. liboqs has no
-such fallback wired up yet — use vcpkg for it even on macOS/Linux, or install
-it yourself and add a `find_package`/`pkg-config` path for it in
+**macOS/Linux without vcpkg:** libsodium and liblzma are available from most
+system package managers (`brew install libsodium xz`,
+`apt install libsodium-dev liblzma-dev`, `emerge dev-libs/libsodium
+app-arch/xz-utils`, ...), picked up via `pkg-config`. liboqs has no such
+fallback wired up yet — use vcpkg for it even on macOS/Linux, or install it
+yourself and add a `find_package`/`pkg-config` path for it in
 `CMakeLists.txt`.
 
 ## Building
@@ -58,7 +78,7 @@ cmake --preset default -DCMAKE_TOOLCHAIN_FILE=./vcpkg/scripts/buildsystems/vcpkg
 cmake --build build
 ```
 
-With a system-installed libsodium (macOS/Linux, via pkg-config):
+With system-installed libsodium/liblzma (macOS/Linux, via pkg-config):
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Debug
@@ -70,3 +90,23 @@ Run the tests:
 ```sh
 ctest --test-dir build --output-on-failure
 ```
+
+## Running
+
+```sh
+./build/rootless       # terminal REPL — /help lists commands
+./build/rootless_tui    # split-pane TUI, opens on a main menu
+```
+
+Quickest way to see two instances actually chat, no Tor needed: run two
+copies, `/listen-local <port>` in one, `/connect-local 127.0.0.1 <port>` in
+the other. For the real thing, `/listen`/`/connect` (or the TUI's "via Tor"
+setup, or pressing `T` on its main menu) do the same over a real onion
+service.
+
+## License
+
+[GNU AGPL-3.0-or-later](LICENSE). Chosen deliberately over a permissive
+license: the goal is that this stays free software permanently, including
+closing the loophole plain GPL leaves open where a modified copy is run as
+a paid hosted service without ever publishing those changes back.

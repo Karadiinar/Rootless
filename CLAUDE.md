@@ -1259,9 +1259,19 @@ stock Android) changes the calculus in a few concrete ways:
   technically work" takes over, hence writing it down now rather than
   later.
 
-- **Concrete prerequisite, not yet done:** no `LICENSE` file exists in this
-  repo, and F-Droid requires an OSI-approved FOSS license to be eligible at
-  all. Needed before this is a real target, not just a nice-to-have.
+- **Prerequisite, done:** `LICENSE` (AGPL-3.0-or-later) — OSI-approved and
+  F-Droid-eligible. Chosen specifically over a permissive license
+  (MIT/Apache/0BSD) or plain GPL: the project's own goal is that the tech
+  stays free as in freedom permanently, not just at the initial release —
+  AGPL's network-use clause is what actually enforces that, closing the
+  loophole plain GPL leaves open (someone can run a *modified* GPL
+  program as a paid hosted service without ever having to publish those
+  changes, since GPL's copyleft triggers on distributing the binary, not
+  on running it). AGPL triggers on *offering the program's functionality
+  to users over a network* too, so a fork quietly turned into a closed
+  paid service still owes its source back. This doesn't forbid
+  monetization outright (nobody can and stay OSI/F-Droid-eligible) — it
+  specifically prevents silent for-profit enclosure of the codebase.
 
 ## Future: GUI frontend (concept, not implemented)
 
