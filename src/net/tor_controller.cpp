@@ -2,6 +2,7 @@
 
 #include <sodium.h>
 
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -181,6 +182,51 @@ void TorController::del_onion(const std::string& service_id) {
     send_command(socket_, "DEL_ONION " + service_id);
     ControlReply reply = read_reply(socket_);
     expect_ok(reply, "DEL_ONION");
+}
+
+BootstrapStatus TorController::bootstrap_status() {
+    send_command(socket_, "GETINFO status/bootstrap-phase");
+    ControlReply reply = read_reply(socket_);
+    expect_ok(reply, "GETINFO status/bootstrap-phase");
+
+    // Real reply shape: "250-status/bootstrap-phase=NOTICE BOOTSTRAP
+    // PROGRESS=10 TAG=handshake SUMMARY=\"Finishing handshake with
+    // directory server\"" followed by a plain "250 OK" — same
+    // substring-scan idiom parse_protocol_info() uses above for
+    // METHODS=/COOKIEFILE=.
+    BootstrapStatus status;
+    for (const auto& line : reply.lines) {
+        constexpr const char* kProgressKey = "PROGRESS=";
+        auto progress_pos = line.find(kProgressKey);
+        if (progress_pos == std::string::npos) {
+            continue;
+        }
+        auto start = progress_pos + std::strlen(kProgressKey);
+        auto end = start;
+        while (end < line.size() && std::isdigit(static_cast<unsigned char>(line[end])) != 0) {
+            ++end;
+        }
+        status.progress_percent = std::stoi(line.substr(start, end - start));
+
+        constexpr const char* kSummaryKey = "SUMMARY=\"";
+        auto summary_pos = line.find(kSummaryKey);
+        if (summary_pos != std::string::npos) {
+            auto summary_start = summary_pos + std::strlen(kSummaryKey);
+            auto summary_end = line.find('"', summary_start);
+            if (summary_end != std::string::npos) {
+                status.summary = line.substr(summary_start, summary_end - summary_start);
+            }
+        }
+        break; // only one bootstrap-phase line is ever present
+    }
+    status.done = status.progress_percent >= 100;
+    return status;
+}
+
+void TorController::signal_shutdown() {
+    send_command(socket_, "SIGNAL SHUTDOWN");
+    ControlReply reply = read_reply(socket_);
+    expect_ok(reply, "SIGNAL SHUTDOWN");
 }
 
 } // namespace rootless::net

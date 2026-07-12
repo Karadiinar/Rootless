@@ -1,5 +1,6 @@
 #include "core/identity.hpp"
 #include "core/session_manager.hpp"
+#include "core/tor_lifecycle.hpp"
 
 #include <sodium.h>
 
@@ -28,9 +29,23 @@ void print_help() {
                "  /who                       list currently connected peers\n"
                "  /disconnect <peer|all>     close one connection (by fingerprint prefix) or all of them\n"
                "  /safetynumber <peer>       show the safety number for one peer (by fingerprint prefix)\n"
+               "  /sendfile <path>           compress, encrypt, and send a file to every connected peer\n"
+               "  /tor [status|start]        detect a running Tor, or locate+launch one if none is found\n"
                "  /help                      show this message\n"
                "  /quit                      exit\n"
                "  <anything else>           sent to every currently connected peer");
+}
+
+std::string describe_tor_availability(rootless::core::TorAvailability availability) {
+    switch (availability) {
+    case rootless::core::TorAvailability::Unavailable:
+        return "not running (try /tor start)";
+    case rootless::core::TorAvailability::AlreadyRunning:
+        return "running (found already running)";
+    case rootless::core::TorAvailability::Launched:
+        return "running (launched by Rootless)";
+    }
+    return "unknown";
 }
 
 } // namespace
@@ -44,11 +59,18 @@ int main() {
     rootless::core::Identity identity;
     std::string my_fingerprint = identity.fingerprint();
     rootless::core::SessionManager manager(std::move(identity));
+    rootless::core::TorLifecycle tor_lifecycle;
 
     manager.set_message_callback([](const std::string& peer_fingerprint, const std::string& text) {
         print_line("< [" + peer_fingerprint.substr(0, 12) + "] " + text);
     });
     manager.set_status_callback([](const std::string& text) { print_line("* " + text); });
+    manager.set_file_received_callback([](const std::string& peer_fingerprint, const std::string& display_filename,
+                                           const std::string& save_path, std::uint64_t total_bytes) {
+        print_line("* received '" + display_filename + "' (" + std::to_string(total_bytes) + " bytes) from " +
+                   peer_fingerprint.substr(0, 12) + ", saved to " + save_path);
+    });
+    tor_lifecycle.set_status_callback([](const std::string& text) { print_line("* " + text); });
 
     print_line("Rootless — your identity fingerprint: " + my_fingerprint);
     print_line("(this identity exists only in RAM and will vanish when this process exits)");
@@ -126,6 +148,30 @@ int main() {
                         print_line("* usage: /safetynumber <peer>");
                     } else {
                         print_line("* safety number: " + manager.safety_number(target));
+                    }
+                } else if (command == "/sendfile") {
+                    std::string path;
+                    iss >> path;
+                    if (path.empty()) {
+                        print_line("* usage: /sendfile <path>");
+                    } else {
+                        manager.send_file(path);
+                        print_line("* sent file: " + path);
+                    }
+                } else if (command == "/tor") {
+                    std::string sub;
+                    iss >> sub;
+                    if (sub == "status") {
+                        print_line("* tor: " + describe_tor_availability(tor_lifecycle.availability()));
+                    } else if (sub.empty() || sub == "start") {
+                        // Blocks this thread for the duration of detection/
+                        // launch/bootstrap — consistent with every other
+                        // command here (/connect, /listen) already blocking
+                        // it for their own network operation.
+                        tor_lifecycle.ensure_running();
+                        print_line("* tor is ready");
+                    } else {
+                        print_line("* usage: /tor [status|start]");
                     }
                 } else {
                     print_line("* unknown command: " + command + " (try /help)");

@@ -96,7 +96,10 @@ run two copies, `/listen-local <port>` in one, `/connect-local 127.0.0.1
 <port>` in the other. `/listen`/`/connect` do the same thing over a real
 onion service instead (needs a running Tor with its control port
 reachable at 127.0.0.1:9051 and SOCKS at 127.0.0.1:9050 — the defaults
-both `TorController` and this REPL assume).
+both `TorController` and this REPL assume). You no longer have to start
+Tor yourself first: `/tor start` in the REPL (or pressing `T` on the TUI's
+main menu) detects an already-running Tor or locates and launches one —
+see `core::TorLifecycle` below.
 
 Test targets, one file per concern, registered in `tests/CMakeLists.txt` via
 the `rootless_add_test(name)` helper (add new tests the same way):
@@ -138,6 +141,24 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   contents. This path had a real bug (see `TorController` below) that a
   NULL-auth-only mock couldn't have caught — don't collapse this back into
   `tor_controller_test`.
+- `tor_controller_bootstrap_test` — `bootstrap_status()`'s
+  `GETINFO status/bootstrap-phase` reply parsing (a mid-bootstrap
+  percentage/summary, then a `done` one) and `signal_shutdown()`'s request
+  framing, against the same NULL-auth fake control-port style as
+  `tor_controller_test` — kept as its own file for the same reason
+  `tor_controller_cookie_auth_test` is: a distinct protocol path deserves
+  its own test, not a bigger shared one.
+- `tor_locator_test` — pure unit test of `looks_like_real_tor()` against
+  canned real/garbage `--version` output; `find_tor_binary()` itself
+  depends on what's actually installed on the machine running the test,
+  so it isn't exercised here (see the real-Tor manual-verification
+  paragraph below).
+- `process_test` — `net::ChildProcess` against a real long-lived binary
+  (not Tor — a universally-available stand-in like `sleep`): `running()`
+  reflects a live child and reaps a naturally-exited one, `terminate()`
+  reliably stops a live child within a bounded time with no zombie left
+  behind, and the destructor does the same for a still-running child that
+  goes out of scope without an explicit `terminate()` call.
 - `session_test` — the full stack (wire framing + hybrid handshake +
   Double Ratchet) end to end over a real loopback `TcpSocket`, no Tor
   needed: two `Session`s, one handshaking as initiator and one as
@@ -188,6 +209,16 @@ the mocks/local-only tests alone. (One data point on timing: a fresh onion
 service's descriptor sometimes needs more than one connection attempt to
 become reachable — Tor surfaces this as a SOCKS5 error, not a hang; that's
 normal circuit-building variance, not a bug to chase.)
+
+Same discipline applies to `core::TorLifecycle` and `net::tor_locator.cpp`:
+their fake-control-port/canned-string tests above cover parsing and
+lifecycle logic, but the *actual* end-to-end flow — no Tor running,
+`find_tor_binary()` finding a real installed `tor`, launching it with real
+CLI flags, watching real bootstrap percentages climb to 100, and
+`signal_shutdown()` actually terminating it cleanly (with a pre-existing
+system Tor correctly left untouched) — is only verified by hand, the same
+way and for the same reason. Re-verify by hand after any change to
+`tor_lifecycle.cpp`/`tor_locator.cpp`/`process.cpp`.
 
 ## Architecture
 
@@ -432,6 +463,59 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   own control-auth cookie file here is expected and doesn't conflict with
   this project's "nothing persists" rule — that rule is about Rootless's
   own keys and messages, not Tor's local IPC authentication.
+
+  **Also implemented: `bootstrap_status()`/`signal_shutdown()`**, added
+  for `core::TorLifecycle` (below) to drive a freshly-launched Tor process.
+  `bootstrap_status()` sends `GETINFO status/bootstrap-phase` and parses
+  Tor's reply (`PROGRESS=`/`SUMMARY="..."`) with the same substring-scan
+  idiom `parse_protocol_info()` already uses for `METHODS=`/`COOKIEFILE=` —
+  used to show real progress while Tor bootstraps its first circuits
+  instead of a silent multi-second hang. `signal_shutdown()` sends `SIGNAL
+  SHUTDOWN`; it's the *preferred* way to stop a Tor process this codebase
+  itself launched (identical code on every platform, unlike OS process
+  signals), with `net::ChildProcess::terminate()` (below) as the forceful
+  fallback only if that doesn't complete quickly.
+
+- **`process.{hpp,cpp}`** — `ChildProcess`, a minimal cross-platform child
+  process launcher (`posix_spawn` on POSIX, `CreateProcess` on Windows;
+  opaque `std::intptr_t` handle, same reasoning as `TcpSocket` above for
+  keeping platform headers out of the rest of the codebase). The first
+  code in this project that manages an external process's lifecycle
+  rather than just talking to a socket someone else already opened —
+  launched to supervise a Tor process `core::TorLifecycle` (below) starts
+  itself. Deliberately narrow: launch, poll `running()`, `terminate()` —
+  no stdin/stdout piping, since Tor's bootstrap progress is read over its
+  control port (`bootstrap_status()` above), not by parsing captured
+  output. `terminate()` is graceful-then-forceful on POSIX (`SIGTERM`,
+  poll, escalate to `SIGKILL`) but goes straight to `TerminateProcess` on
+  Windows — there's no portable graceful-signal equivalent for an
+  arbitrary child there, which is exactly why `TorLifecycle` prefers
+  `signal_shutdown()` over the control port first and only falls back to
+  this. **Known, documented gap:** a hard crash of Rootless itself (not a
+  clean exit) can orphan a launched Tor process — not portably solvable
+  (`PR_SET_PDEATHSIG` is Linux-only and needs `fork()` instead of
+  `posix_spawn`, no macOS equivalent at all); mitigated on **Windows only**
+  via a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. An orphaned
+  Tor holds no Rootless secrets and is still cookie-auth-gated — a stale
+  nuisance, not a security hole.
+
+- **`tor_locator.{hpp,cpp}`** — `find_tor_binary()`/`looks_like_real_tor()`,
+  locating an installed `tor` binary when nothing's already listening on
+  the control port. Searches well-known absolute install paths first (Linux
+  package-manager locations, macOS Homebrew/MacPorts, Windows Program
+  Files), *then* falls back to `PATH` — deliberately in that order, since a
+  package-manager-installed Tor is trusted before PATH is ever consulted.
+  Whatever candidate is found is sanity-checked by actually running
+  `<candidate> --version` (captured to a temp file — a one-shot helper
+  kept separate from `ChildProcess`, which is designed for long-lived
+  supervision, not output capture) and requiring the output start with
+  `"Tor version"`. **This is a sanity check, not real supply-chain
+  verification** — no signature/checksum check against a known-good Tor
+  release. A system-installed Tor is something the user's OS/package
+  manager already vetted, the same trust posture already taken for
+  libsodium/liblzma via pkg-config; real supply-chain verification (for a
+  *bundled* Tor binary specifically) is future work — see "Future:
+  bundled/auto-provisioned Tor" below.
 
 ### Implemented — `src/core/`
 
@@ -755,6 +839,70 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   `frame.cpp`'s `kMaxFrameSize` and `double_ratchet.cpp`'s
   `kMaxSkipPerRatchetEvent`.
 
+- **`tor_lifecycle.{hpp,cpp}`** — `TorLifecycle`, so a first-time user
+  isn't required to have started Tor themselves before anything in
+  Rootless can use the real onion-service network. A standalone class,
+  not a `SessionManager` method: a system Tor process is a coarser-grained
+  lifetime than any one `Identity`'s session registry, and needs to be
+  actionable from the main menu before the user has even picked
+  host/client mode. `ensure_running()` is idempotent: it tries the
+  existing default control port first (`net::TorController::connect()` +
+  `authenticate()` already *is* a complete "is Tor already running"
+  check — no new code needed for that happy path), and only on failure
+  locates (`net::find_tor_binary()`) and launches
+  (`net::ChildProcess::launch()`) a `tor` binary, retries connecting to
+  its control port with a short bounded backoff (a real race — Tor's
+  control port isn't open the instant the process is spawned, not
+  hypothetical), then polls `bootstrap_status()` to completion, reporting
+  progress via `set_status_callback()` throughout (same
+  `std::function<void(const std::string&)>` signature as
+  `SessionManager::set_status_callback`, so both frontends' wiring is
+  near copy-paste of code they already have).
+
+  **Ownership/lifecycle rule — mirrors `SessionManager`'s own
+  single-writer registry discipline.** Only ever terminates a Tor process
+  *this class itself launched* (`signal_shutdown()` over the control
+  connection first, `net::ChildProcess::terminate()` as the forceful
+  fallback) — never one it merely detected already running, where
+  teardown is limited to closing our own control connection (correctly
+  removing only the onion service *that* connection created, leaving the
+  rest of that system Tor instance untouched). Whether `launched_process_`
+  is populated is the single source of truth for that distinction, the
+  same shape of rule as "only a peer's own reader thread resets its own
+  session entry" below.
+
+  **Deliberately a separate control connection from
+  `SessionManager::tor_controller_`.** `SessionManager` keeps its own
+  `TorController` alive because an `ADD_ONION`-created service's lifetime
+  is tied to the connection that created it; `TorLifecycle`'s connection
+  exists only to check readiness, poll bootstrap, and (for a self-launched
+  Tor) send `SIGNAL SHUTDOWN`. Sharing one connection between these two
+  purposes would wrongly couple "is Tor alive" bookkeeping to "is my onion
+  service alive" — Tor supports multiple simultaneous control connections,
+  so keeping them separate costs nothing.
+
+  **Real bug, now fixed — read this before dropping `-f`/`--ignore-missing-torrc`
+  from the launch args.** The first version launched Tor with only
+  `--SocksPort`/`--ControlPort`/`--CookieAuthentication`/`--DataDirectory`
+  plus `--ignore-missing-torrc`, assuming that flag alone made the launch
+  fully self-contained. It doesn't: `--ignore-missing-torrc` only
+  suppresses the error when Tor's *default* torrc (`/etc/tor/torrc` on
+  Linux) is missing — if that file exists, Tor loads it regardless. Hit
+  for real against a package-installed system Tor (Gentoo) whose
+  `/etc/tor/torrc` carries a `User tor` directive meant for a root-started
+  service; launched unprivileged, Tor failed config parsing with "Error
+  setting groups ... Operation not permitted" and Rootless's own error
+  surfaced as an unhelpful "control port never became reachable" (it never
+  even got that far — the process exited immediately on a config error,
+  which the connect-retry loop couldn't distinguish from "still starting
+  up"). The fix: also pass `-f <data_dir>/unused-torrc` (a path guaranteed
+  not to exist), which combined with `--ignore-missing-torrc` makes Tor
+  skip loading *any* torrc, including the compiled-in default — this
+  launch is meant to be fully specified by its own CLI flags, so no
+  config file should ever be read. Don't reintroduce a plain
+  `--ignore-missing-torrc`-only launch; it silently reads whatever the
+  system's default torrc happens to contain.
+
 ### `src/main.cpp`
 
 A working IRC-style terminal REPL: `/listen`, `/listen-local <port>`,
@@ -767,12 +915,22 @@ connected peer (`<peer>` arguments are matched by a unique hex-prefix of a
 drive the same `SessionManager` API directly instead of reimplementing
 session handling.
 
-**Not yet wired up here:** `SessionManager::send_file()` and
-`set_file_received_callback()` exist and are tested (`file_transfer_test`),
-but there is no `/sendfile <path>` REPL command yet — a small, one-line
-addition (parse the path, call `send_file()`, catch-and-print on
-`std::exception`, same pattern every other command already uses) whenever
-someone picks it up next.
+**File transfer, wired up here too.** `/sendfile <path>` calls
+`SessionManager::send_file()` and prints `sent file: <path>` on success;
+`set_file_received_callback()` prints a `received '<name>' (<n> bytes)
+from <peer>, saved to <path>` line when a transfer completes — same
+pattern every other command/callback in this file already uses
+(catch-and-print on `std::exception`), mirroring `src/tui/`'s own
+`/sendfile` support (see below).
+
+**Tor lifecycle.** `/tor status` reports `core::TorLifecycle::availability()`
+in one line; `/tor start` (or bare `/tor`) calls `ensure_running()`
+synchronously on the REPL's own input-loop thread — blocking it for the
+duration of detection/launch/bootstrap is consistent with every other
+command here (`/connect`, `/listen`) already blocking that same thread for
+their own network operation, so no extra threading is needed in the REPL
+specifically (contrast `src/tui/`'s main menu below, which can't afford to
+block the render loop the same way).
 
 Keep the module boundaries as sketched throughout this section
 (`crypto/` = pure cryptographic primitives with no networking or I/O;
@@ -826,18 +984,35 @@ nothing to lock.
 
 **Command surface**: identical vocabulary to the REPL (`/listen`,
 `/listen-local`, `/connect`, `/connect-local`, `/who`, `/disconnect`,
-`/safetynumber`, `/help`, `/quit`, plain text), reimplemented fresh in
-`App::submit_line()` rather than shared with `main.cpp` — the REPL's
-dispatch is a small inline `if`/`else if` chain inside its own loop, not a
-reusable function, and refactoring a working, tested file just to share
-~40 lines wasn't worth the churn. `main.cpp` (the REPL) is untouched.
-**Plus `/sendfile <path>`**, since this is the first frontend built with
-file transfer in mind — the REPL still doesn't have it (see its own
-"not yet wired up" note above). The safety-number verification reminder
-(the same fixed string `SessionManager` already emits on every connect)
-gets its own highlight color instead of blending in with ordinary status
+`/safetynumber`, `/sendfile <path>`, `/help`, `/quit`, plain text),
+reimplemented fresh in `App::submit_line()` rather than shared with
+`main.cpp` — the REPL's dispatch is a small inline `if`/`else if` chain
+inside its own loop, not a reusable function, and refactoring a working,
+tested file just to share ~40 lines wasn't worth the churn. `main.cpp`
+(the REPL) is untouched. The safety-number verification reminder (the
+same fixed string `SessionManager` already emits on every connect) gets
+its own highlight color instead of blending in with ordinary status
 lines — a real fix for something the plain-text REPL can't do anything
 about, not just decoration.
+
+**Tor lifecycle, main-menu level rather than a slash command.** Unlike
+every other command above, Tor setup isn't a `submit_line()` branch — it's
+a persistent status line above the main-menu banner (`"Tor: not
+detected — press T to launch"` / `"Tor: bootstrapping 42% — ..."` /
+`"Tor: running (...)"`), color-coded by the same substring-match idiom
+`push_status()` already uses for the safety-number reminder, plus a `T`
+keyboard shortcut alongside `1`/`2`/`3`. `App` itself has **no
+`core::TorLifecycle` reference at all** — `set_tor_status(text)` and
+`set_tor_launch_callback(callback)` mirror `set_exit_callback()`'s existing
+indirection exactly, keeping `App` free of any dependency on
+`TorLifecycle`. `main.cpp` owns the actual `TorLifecycle` and a tracked
+(never detached — same lesson as `SessionManager`'s own past
+detached-thread bug) background thread for `ensure_running()`, since that
+call can block for many seconds while Tor bootstraps — running it directly
+in the `T` keypress handler would freeze the whole UI for that long, unlike
+the REPL's `/tor start` (see `src/main.cpp` above), which can get away with
+blocking its single input-loop thread the same way `/connect`/`/listen`
+already do.
 
 **Main menu (implemented) — client mode / host a room / exit.** The app
 no longer drops straight into the chat screen: it opens on a main menu
@@ -901,6 +1076,11 @@ suite (driving a real full-screen terminal UI needs a pty, not something
 worth wiring into CI for this project's size) — re-verify by hand after
 any change to `src/tui/` the way `net/`'s real-Tor exercises are
 re-verified by hand.
+
+**Tor lifecycle status line/`T` shortcut specifically still needs its own
+real-Tor hand-verification pass** (see the `core::TorLifecycle`
+re-verification note under `src/net/`/`src/core/` above) — the
+pseudo-terminal exercise above predates this feature.
 
 ## Future: self-distribution and trust bootstrapping (concept, not implemented)
 
@@ -969,6 +1149,59 @@ verifiably-untampered first copy of this thing with zero central
 authority." Don't implement peer-vote-based verification for anything
 security-relevant; if this comes up, it means signing/reproducible-builds
 work is overdue, not that the vote count needs tuning.
+
+## Future: bundled/auto-provisioned Tor (concept, not implemented)
+
+`core::TorLifecycle` (implemented, see Architecture above) covers "detect
+or launch a Tor the user already has" — genuinely useful, but still
+requires Tor to be installed somewhere on the system first. The next step,
+explicitly deferred rather than half-built now: ship "tiny Tor" binaries
+for Linux/macOS/Windows (or otherwise guarantee one is always available)
+so a completely fresh install works with zero prerequisites — "dummy
+proof," in the sense that a first-time user does nothing beyond running
+Rootless itself.
+
+**Reality check that shapes this idea, worth writing down before it's
+forgotten:** literally compiling Tor from source *on the end user's
+machine* is incompatible with "dummy proof" — Tor is an autotools project
+needing libevent/openssl/zlib dev headers and a C toolchain, nothing like
+`src/tui/`'s clean CMake `FetchContent` story for FTXUI. "Bundle prebuilt
+binaries" and "build one from source automatically" reconcile into one
+coherent design only if the build (or, simpler, fetching Tor Project's own
+official signed prebuilt binaries — the "Expert Bundle," the same thing
+Tor Browser/Orbot ship) happens once, at **Rootless's own release/CI
+time** — the end user always receives a ready-to-run binary next to the
+app, never builds or fetches anything themselves.
+
+- **Where it lives**: a `tor/` directory next to the Rootless executable
+  (resolved via each platform's "path of the running executable" API —
+  `/proc/self/exe`, `_NSGetExecutablePath`, `GetModuleFileNameW`).
+  `net::find_tor_binary()`'s search list (see `src/net/` above) gets
+  exactly one new entry prepended, checked before system paths — a
+  trivial addition to existing machinery, no new runtime code needed.
+- **Provenance is a direct instance of "Future: self-distribution and
+  trust bootstrapping" above, not a new problem.** Verify a fetched Tor
+  Expert Bundle using that section's exact two-question split: *"is this
+  identical to what the signer signed?"* (GPG signature check against Tor
+  Project's key, safe to do from any mirror) and *"is the signing key
+  itself legitimate?"* (TOFU/cross-publication-pin Tor Project's key
+  fingerprint, the same way that section already prescribes for
+  Rootless's own future release key). For any platform without an
+  official Expert Bundle, a maintainer/CI from-source build fills the gap
+  — never the end user's machine — signed with Rootless's own release key
+  like every other shipped artifact.
+- **What "dummy proof" means here, concretely**: first run just works,
+  zero prompts, zero network fetches at runtime. It explicitly does **not**
+  mean building Tor's autotools tree on the user's machine, and does not
+  mean silently fetching anything unverified at first-run time.
+- **A genuinely new release-engineering category**, separate from the
+  CMake build entirely: packaging/signing/publishing a companion binary
+  per platform (Linux x86_64/arm64, macOS x86_64/arm64, Windows x86_64),
+  with its own key material and its own update cadence (when does a
+  Rootless release pick up the next Tor Expert Bundle release?).
+  `CMakeLists.txt` and the existing vcpkg/pkg-config/`FetchContent`
+  dependency resolution stay completely untouched — this fetch/verify
+  step lives in release tooling, never at C++ build time.
 
 ## Future: Android port, GrapheneOS-first (concept, not implemented)
 
@@ -1099,3 +1332,12 @@ No "recent contacts," no chat history, no membership list.
   dependencies for a frontend, like FTXUI, aren't held to this same bar —
   they never touch key material.)
 - Tor is a runtime dependency (external process), never a linked library.
+  `core::TorLifecycle`/`net::ChildProcess` (see Architecture above) now
+  manage that external process's lifecycle — detecting or launching a
+  system-installed `tor` binary — but this doesn't change the line above:
+  Tor is still never linked into `rootless_core`, only supervised as a
+  subprocess. A future bundled/auto-provisioned Tor binary (see "Future:
+  bundled/auto-provisioned Tor" above) doesn't change this either — it
+  would still be an external binary launched as a subprocess, just one
+  Rootless ships next to itself instead of relying on the system to
+  provide.

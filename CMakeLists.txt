@@ -72,10 +72,13 @@ add_library(rootless_core
     src/net/tcp_socket.cpp
     src/net/socks_client.cpp
     src/net/tor_controller.cpp
+    src/net/process.cpp
+    src/net/tor_locator.cpp
     src/net/frame.cpp
     src/core/session.cpp
     src/core/session_manager.cpp
     src/core/file_transfer.cpp
+    src/core/tor_lifecycle.cpp
 )
 target_include_directories(rootless_core PUBLIC src)
 target_link_libraries(rootless_core PUBLIC ${SODIUM_TARGET} OQS::oqs ${LZMA_TARGET} Threads::Threads)

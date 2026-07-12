@@ -77,6 +77,27 @@ void App::push_status(std::string text) {
 
 void App::set_exit_callback(std::function<void()> callback) { exit_callback_ = std::move(callback); }
 
+void App::set_tor_status(std::string text) { tor_status_text_ = std::move(text); }
+
+void App::set_tor_launch_callback(std::function<void()> callback) { tor_launch_callback_ = std::move(callback); }
+
+ftxui::Color App::tor_status_color() const {
+    using ftxui::Color;
+    // Same substring-match idiom push_status() already uses to spot the
+    // safety-number reminder — the status text itself is the only state
+    // this needs to inspect, no separate enum to keep in sync with it.
+    if (tor_status_text_.find("ready") != std::string::npos) {
+        return Color::Green;
+    }
+    if (tor_status_text_.find("error") != std::string::npos) {
+        return Color::Red;
+    }
+    if (tor_status_text_.find("not detected") != std::string::npos) {
+        return Color::GrayLight;
+    }
+    return Color::Yellow; // launching / bootstrapping / found a running instance
+}
+
 void App::push_help() {
     push_log(LogKind::Status, "commands:");
     push_log(LogKind::Status, "  /listen                        bring up a real onion service (needs Tor running)");
@@ -354,6 +375,15 @@ ftxui::Component App::build_main_menu() {
             activate();
             return true;
         }
+        // 'T': launch/detect Tor. Handled here (main-menu level, not
+        // buried in Host/Client setup) since a first-time user needs Tor
+        // running before either setup screen's "via Tor" path can work at
+        // all. main.cpp owns the actual background thread this fires —
+        // see set_tor_launch_callback()'s doc comment.
+        if ((event == Event::Character('t') || event == Event::Character('T')) && tor_launch_callback_) {
+            tor_launch_callback_();
+            return true;
+        }
         return false;
     });
 
@@ -363,9 +393,11 @@ ftxui::Component App::build_main_menu() {
                    text(""),
                    text("Rootless — decentralized encrypted chat") | bold | center,
                    text(""),
+                   text(tor_status_text_) | color(tor_status_color()) | center,
+                   text(""),
                    with_shortcuts->Render(),
                    text(""),
-                   text("(arrow keys + Enter, or press 1/2/3)") | dim | center,
+                   text("(arrow keys + Enter, or press 1/2/3 — T to set up Tor)") | dim | center,
                }) |
                center;
     });

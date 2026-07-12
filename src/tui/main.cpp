@@ -2,14 +2,17 @@
 
 #include "core/identity.hpp"
 #include "core/session_manager.hpp"
+#include "core/tor_lifecycle.hpp"
 
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/screen_interactive.hpp>
 
 #include <sodium.h>
 
+#include <atomic>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <utility>
 
 // Entry point for the TUI frontend — kept thin by design, same philosophy
@@ -26,6 +29,7 @@ int main() {
     rootless::core::Identity identity;
     std::string my_fingerprint = identity.fingerprint();
     rootless::core::SessionManager manager(std::move(identity));
+    rootless::core::TorLifecycle tor_lifecycle;
 
     rootless::tui::App app(manager, my_fingerprint);
 
@@ -64,7 +68,44 @@ int main() {
         screen.PostEvent(ftxui::Event::Custom);
     });
 
+    tor_lifecycle.set_status_callback([&screen, &app](const std::string& text) {
+        screen.Post([&app, text] { app.set_tor_status("Tor: " + text); });
+        screen.PostEvent(ftxui::Event::Custom);
+    });
+
+    // ensure_running() can block for many seconds while Tor bootstraps, so
+    // it runs on its own thread rather than directly in the 'T' keypress
+    // handler — blocking the UI thread that long would freeze rendering
+    // and input for the whole app. Not detached, per the exact lesson
+    // documented for SessionManager's own past detached-thread bug (see
+    // CLAUDE.md): joined before a new one starts and again after
+    // screen.Loop() returns below.
+    std::thread tor_thread;
+    std::atomic<bool> tor_launch_in_progress{false};
+    app.set_tor_launch_callback([&] {
+        if (tor_launch_in_progress.exchange(true)) {
+            return; // already in flight; 'T' pressed again is a no-op
+        }
+        if (tor_thread.joinable()) {
+            tor_thread.join();
+        }
+        tor_thread = std::thread([&] {
+            try {
+                tor_lifecycle.ensure_running();
+            } catch (const std::exception& e) {
+                std::string message = e.what();
+                screen.Post([&app, message] { app.set_tor_status("Tor: error — " + message); });
+                screen.PostEvent(ftxui::Event::Custom);
+            }
+            tor_launch_in_progress = false;
+        });
+    });
+
     screen.Loop(app.component());
+
+    if (tor_thread.joinable()) {
+        tor_thread.join();
+    }
 
     return 0;
 }

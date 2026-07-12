@@ -3,6 +3,7 @@
 #include "core/session_manager.hpp"
 
 #include <ftxui/component/component.hpp>
+#include <ftxui/screen/color.hpp>
 
 #include <deque>
 #include <functional>
@@ -62,6 +63,22 @@ public:
     // which App deliberately doesn't own — see class doc comment).
     void set_exit_callback(std::function<void()> callback);
 
+    // Updates the Tor status line shown above the main menu banner. Called
+    // by main.cpp from core::TorLifecycle's status callback (itself
+    // already screen.Post-marshaled onto the UI thread before this is
+    // called, same as every other cross-thread update here). App
+    // deliberately has no core::TorLifecycle reference of its own —
+    // display-only text in, exactly like push_status() takes plain
+    // strings rather than a SessionManager reference.
+    void set_tor_status(std::string text);
+
+    // Fired when the user presses 'T' on the main menu. main.cpp owns the
+    // actual core::TorLifecycle and the background thread that calls
+    // ensure_running() on it (a multi-second operation that must not block
+    // the UI thread) — mirrors set_exit_callback()'s indirection, keeping
+    // App itself free of any dependency on core::TorLifecycle.
+    void set_tor_launch_callback(std::function<void()> callback);
+
 private:
     void submit_line(const std::string& line);
     void push_help();
@@ -70,6 +87,7 @@ private:
     ftxui::Element render_sidebar() const;
     ftxui::Element render_log_pane() const;
     ftxui::Element render_banner() const;
+    ftxui::Color tor_status_color() const;
 
     // One build_*_screen() per Screen value, composed into a
     // ftxui::Container::Tab in component(). Each returns a fully-formed
@@ -105,6 +123,11 @@ private:
     std::string listen_status_; // empty == not listening
 
     std::function<void()> exit_callback_;
+
+    // Tor status line shown above the main-menu banner, and the callback
+    // fired on 'T' — see set_tor_status()/set_tor_launch_callback() above.
+    std::string tor_status_text_ = "Tor: not detected — press T to launch";
+    std::function<void()> tor_launch_callback_;
 
     // Screen navigation — matches the Screen enum's ordinals.
     int active_screen_ = static_cast<int>(Screen::MainMenu);
