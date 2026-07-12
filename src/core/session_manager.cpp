@@ -4,9 +4,11 @@
 
 #include <sodium.h>
 
+#include <chrono>
 #include <filesystem>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace rootless::core {
@@ -366,6 +368,41 @@ std::string SessionManager::resolve_prefix_locked(const std::string& fingerprint
 
 void SessionManager::adopt_session(Session session) {
     std::string fingerprint = session.peer_fingerprint();
+
+    // Real bug, now fixed — a fast disconnect() immediately followed by
+    // reconnecting to the same peer used to get spuriously dropped as
+    // "already connected" below: disconnect() only closes that peer's
+    // socket (per the registry's single-writer invariant, it never resets
+    // entry.session itself), so the old entry lingers until its own
+    // reader thread notices the closed socket and clears it — a race a
+    // fast reconnect could easily win. The fix: distinguish a *stale*
+    // entry (session present, but its socket is already closed — Session::
+    // is_closed()) from a *genuinely still-live* one, and give the stale
+    // case a short bounded window to actually get reaped before deciding.
+    // This can't be done by just joining that reader thread directly here
+    // — its own cleanup path needs to acquire session_mutex_ itself to
+    // reset its entry (see run_reader_loop()'s catch block), so holding
+    // the lock while joining it would deadlock. Instead, poll with the
+    // lock released between checks: once the socket is closed, that
+    // thread's blocked receive() fails almost immediately, so this
+    // resolves in well under the bound in practice, and adds zero delay
+    // at all to the genuinely-still-connected case (the very first check
+    // below already finds it "not stale" and stops waiting immediately).
+    constexpr int kMaxStaleWaitIterations = 50;
+    constexpr auto kStaleWaitStep = std::chrono::milliseconds(20); // 50 * 20ms = 1s bound
+    for (int i = 0; i < kMaxStaleWaitIterations; ++i) {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        reap_dead_entries_locked();
+        auto it = sessions_.find(fingerprint);
+        bool stale = it != sessions_.end() && it->second.session.has_value() && it->second.session->is_closed();
+        if (!stale) {
+            break; // either already gone, or genuinely still live — stop waiting either way
+        }
+        // Deliberately sleeps with the lock released (lock_guard's scope
+        // ends here each iteration) so the stale entry's own reader
+        // thread can actually acquire session_mutex_ to reset it.
+        std::this_thread::sleep_for(kStaleWaitStep);
+    }
 
     std::lock_guard<std::mutex> lock(session_mutex_);
     reap_dead_entries_locked();

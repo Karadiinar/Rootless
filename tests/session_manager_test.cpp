@@ -115,6 +115,24 @@ int main() {
     assert(alice.connected_peers()[0] == carol_fp);
     assert(bob.connected_peers()[0] == carol_fp);
 
+    // (c.1) Real bug, now fixed: reconnecting to a peer immediately after
+    // disconnecting it must not be spuriously dropped as "already
+    // connected" just because the old registry entry hasn't been reaped
+    // yet by its own reader thread. Deliberately no delay at all between
+    // disconnect() and the reconnect attempt — that back-to-back timing
+    // is exactly the historical race (see adopt_session()'s own comment
+    // in session_manager.cpp); a retry used to be needed here, it no
+    // longer is.
+    // Before this: bob is connected only to carol (alice was severed in
+    // (c) above), so bob should end up back at exactly 1 peer (carol)
+    // after the disconnect+immediate-reconnect, and carol's own peer
+    // count (alice + bob) is unaffected throughout.
+    bob.disconnect(carol_fp.substr(0, 16));
+    bob.connect_locally("127.0.0.1", kCarolPort);
+    assert(wait_until([&]() { return bob.connected_peers().size() == 1; }, kTimeout));
+    assert(bob.connected_peers()[0] == carol_fp);
+    assert(wait_until([&]() { return carol.connected_peers().size() == 2; }, kTimeout));
+
     // (d) Gap A regression: a stalled inbound connection that never
     // completes its handshake must not prevent a second, real peer from
     // being accepted afterwards — it must only delay it, bounded by

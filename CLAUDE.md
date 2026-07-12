@@ -203,6 +203,10 @@ the `rootless_add_test(name)` helper (add new tests the same way):
   with correct sender attribution, disconnecting one edge (by fingerprint
   prefix) leaves the other two peers' sessions undisturbed, and all three
   `SessionManager`s tear down cleanly without hanging. Also covers the
+  disconnect-then-immediately-reconnect fix (see `adopt_session()`'s "Real
+  bug, now fixed" comment in `session_manager.cpp` below): reconnecting to
+  a peer right after disconnecting it, with no artificial delay at all,
+  succeeds without needing a retry. Also covers the
   accept-loop handshake-timeout fix (see `session_manager.cpp` below): a
   stalled inbound connection (raw `TcpSocket::connect()`, no handshake)
   doesn't prevent a second, real peer from being accepted afterwards,
@@ -1078,15 +1082,41 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   background thread here is joined before destruction, not just
   eventually finished.
 
-  **Known simplifications, not yet fixed:** only one listener per process
+  **Known simplification, not yet fixed:** only one listener per process
   (calling `start_listening_via_tor()`/`start_listening_locally()` twice
-  throws rather than hot-swapping); a fast `disconnect()` immediately
-  followed by reconnecting to the same peer can occasionally get
-  spuriously dropped as "already connected to X" if that peer's old reader
-  thread hasn't finished tearing down yet (retry works); no
-  nickname/presence protocol, so `peer_fingerprint()` (hex Ed25519
-  identity key) — which now also doubles as the registry key — is the
-  only label for who you're talking to.
+  throws rather than hot-swapping).
+
+  **No live nickname/presence protocol for an unrecognized peer** —
+  `peer_fingerprint()` (hex Ed25519 identity key) is still the only label
+  for someone you haven't saved as a contact. Partially, not fully,
+  addressed by `core::LocalVault`'s contacts (see the RAM-only exception
+  writeup and `core/contact_store.hpp` above): once saved, a peer shows up
+  under the *local* nickname you chose for them, but that's a label you
+  assign after the fact, not something a peer announces about themselves
+  live in-session — an unrecognized/not-yet-saved connection is still just
+  a fingerprint prefix in `/who`, the sidebar, etc.
+
+  **Real bug, now fixed — read this before touching `adopt_session()`'s
+  "already connected" check.** A fast `disconnect()` immediately followed
+  by reconnecting to the same peer used to get spuriously dropped as
+  "already connected to X": `disconnect()` only closes that peer's socket
+  (per this registry's own single-writer invariant, it never resets
+  `entry.session` itself — only that peer's own reader thread does, once
+  it notices), so the old entry could still be present, unreaped, at the
+  exact moment a fast reconnect attempt called `adopt_session()` again,
+  which saw the entry and (wrongly) treated it as a live duplicate. The
+  fix: `adopt_session()` now distinguishes a *stale* entry (session
+  present, but `Session::is_closed()` — a new accessor delegating to
+  `TcpSocket::valid()`) from a genuinely *live* one, and gives the stale
+  case a short (1s-bounded) window to actually get reaped before deciding
+  — **not** by joining that reader thread directly, which would deadlock
+  (its own cleanup path needs to acquire `session_mutex_` itself to reset
+  its entry, the exact same lock `adopt_session()` would be holding), but
+  by polling with the lock released between checks. Adds zero delay to
+  the genuinely-still-connected case — that check fails "not stale"
+  immediately, on the very first iteration. Covered by
+  `session_manager_test`'s case (c.1): disconnect immediately followed by
+  reconnect, no artificial delay, no retry needed.
 
 - **`file_transfer.{hpp,cpp}`** — `FileSender`/`FileReceiver` and
   `sanitize_and_resolve_save_path()`, the disk I/O and per-transfer

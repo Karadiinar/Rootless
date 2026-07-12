@@ -107,6 +107,17 @@ public:
     // connection ended). Does not touch ratchet state.
     void close();
 
+    // True once close() has run. Used by SessionManager::adopt_session()
+    // to tell a genuinely still-live duplicate connection apart from a
+    // stale registry entry whose socket was already closed (e.g. via
+    // disconnect()) but whose reader thread hasn't reset the entry yet —
+    // see the registry's single-writer invariant in session_manager.hpp.
+    // Every call site that closes a Session's socket does so while
+    // holding SessionManager's session_mutex_, and every caller of this
+    // method holds that same lock too, so the underlying read is properly
+    // synchronized despite TcpSocket::valid() itself doing no locking.
+    bool is_closed() const noexcept { return !socket_.valid(); }
+
     // Hex-encoded Ed25519 identity public key of the peer, for display —
     // there is no nickname protocol yet, so this is the only stable label
     // for who you're talking to.
