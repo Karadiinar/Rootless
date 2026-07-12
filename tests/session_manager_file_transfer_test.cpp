@@ -166,6 +166,9 @@ int main() {
     std::ifstream in(received.events[0].save_path, std::ios::binary);
     std::string received_content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     assert(received_content == content);
+    in.close(); // must close before remove_all() below — Windows refuses to
+                // delete a file (or its parent directory tree) while a
+                // handle to it is still open, unlike POSIX
 
     fs::remove_all(scratch);
     std::printf("all tests passed\n");

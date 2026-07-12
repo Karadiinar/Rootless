@@ -313,6 +313,101 @@ system Tor correctly left untouched) — is only verified by hand, the same
 way and for the same reason. Re-verify by hand after any change to
 `tor_lifecycle.cpp`/`tor_locator.cpp`/`process.cpp`.
 
+## Cross-platform build verification
+
+Every platform-conditional code path (`_WIN32` in `tcp_socket.cpp`,
+`process.cpp`, `password_input.cpp`, `tor_locator.cpp`, `tor_lifecycle.cpp`,
+`identity_store.cpp`/`contact_store.cpp`, plus `CMakeLists.txt`'s `WIN32`/
+`MSVC` branches) had only ever been *read*, never actually compiled against
+a real Windows or macOS toolchain, until this pass.
+
+**Windows: genuinely verified via a mingw-w64 cross-build + Wine, not just
+reviewed.** `x86_64-w64-mingw32-g++`/`wine64` are both available in this
+dev environment, and vcpkg has real mingw triplets — used
+`x64-mingw-dynamic` specifically, since `liboqs`'s `vcpkg.json` declares
+`"supports": "!uwp & !(windows & static)"` (Windows+static is explicitly
+excluded). All four dependencies (`libsodium` — via its portfile's
+explicit `VCPKG_TARGET_IS_MINGW` autotools branch and dedicated
+`001-mingw-i386.patch` — `liboqs` + its `openssl` dependency, `liblzma`,
+`ftxui`) built from source for this triplet with zero patches needed, and
+`rootless`/`rootless_tui`/all 24 test binaries compiled and linked cleanly
+— including every `_WIN32` branch listed above, compiled for real for the
+first time. The full `ctest` suite was then run under `wine64` (`WINEPATH`
+pointed at vcpkg's installed `bin/` dir for the three dependencies that
+stay genuinely shared even with `-static -static-libgcc -static-libstdc++`
+on the link line — `liboqs.dll`/`libsodium-26.dll`/`liblzma.dll`; FTXUI is
+static-only regardless of triplet): **24/24 passed**, plus a manual smoke
+test of the real `rootless.exe` REPL (identity setup, `/listen-local`,
+`/who`) and `rootless_tui.exe` (FTXUI's identity-setup screen rendered
+correctly — proper ANSI styling, mouse-tracking sequences enabled) both
+running correctly under Wine.
+
+**Real bug, now fixed — read this before opening a file in any test that
+later calls `fs::remove_all()` in the same scope.**
+`session_manager_file_transfer_test.cpp` initially failed under Wine with
+`filesystem_error: cannot remove all: Sharing violation`. Root cause: the
+test opens `std::ifstream in(received_path, ...)` to verify the received
+file's content, then calls `fs::remove_all(scratch)` on its parent
+directory later in the same function *without ever closing `in`* — the
+`ifstream`'s destructor doesn't run until `main()` returns, well after the
+cleanup call. POSIX happily unlinks a file with an open read handle (the
+fd keeps working until closed); Windows does not allow deleting a file (or
+a directory containing one) while any handle to it is still open, a real
+filesystem semantics difference this project's Linux-only testing had
+never surfaced. **Not a production bug** — `core::FileReceiver` (see
+`file_transfer.cpp`) already calls `out_.close()` right after finishing a
+transfer, so the actual received-file handle is properly closed before
+this test's own verification code even opens it for reading; this was
+purely the test's own verification `ifstream` never being closed. Fixed
+with an explicit `in.close()` before the `remove_all()` call. Checked
+every other test that both opens a file and later calls
+`remove_all()`/`std::remove()` in the same run (`file_transfer_test.cpp`,
+`identity_store_test.cpp`, `contact_store_test.cpp`,
+`tor_controller_cookie_auth_test.cpp`, `tor_controller_safecookie_auth_test.cpp`)
+— every other one scopes its file I/O inside a small helper function
+(`read_whole_file()`/`write_file()`-style), so the stream's destructor
+already runs well before any later cleanup call; this was the one place
+the pattern was missed.
+
+Two things worth noting about the toolchain setup itself, in case this
+cross-build is ever repeated: (1) a naive mingw toolchain file that sets
+`CMAKE_FIND_ROOT_PATH_MODE_LIBRARY`/`_INCLUDE`/`_PACKAGE` to `ONLY` breaks
+vcpkg entirely — it silently restricts `find_library()`/`find_package()`
+to only resolve inside the raw mingw sysroot, hiding every vcpkg-installed
+package even though the files genuinely exist; `BOTH` is the setting that
+actually works with vcpkg's toolchain. (2) `VCPKG_APPLOCAL_DEPS` (on by
+default) runs vcpkg's own post-build DLL-copying step and produced 0-byte
+corrupted DLL copies in this environment (readable via a plain `file`/`ls`
+check on the "up to date" destination it claimed to have already placed) —
+unrelated to whether Rootless's own code compiles or links correctly
+(that had already succeeded before this step ran); worked around here
+with `-DVCPKG_APPLOCAL_DEPS=OFF` plus a `WINEPATH` pointed at vcpkg's
+`bin/` directory instead of copying DLLs at all.
+
+**macOS: reviewed by hand, not build-verified — no cross-toolchain
+available in this environment (no osxcross, no Apple SDK), and using one
+without a real Mac would be improper regardless.** Every `__APPLE__`
+branch (`~/Library/Application Support/Rootless/` for
+`identity_store.cpp`/`contact_store.cpp`, `~/Library/Caches/Rootless/tor`
+for `tor_lifecycle.cpp`) matches real Apple platform conventions, and
+every POSIX branch shared between Linux and macOS (`tcp_socket.cpp`,
+`process.cpp`'s `posix_spawn` usage, `password_input.cpp`'s termios code,
+`tor_locator.cpp`'s `access()`/well-known-paths list, which already
+includes Homebrew/MacPorts) behaves identically on both — `posix_spawn`
+is in fact more natively optimized on macOS than the Linux glibc wrapper,
+and `posix_spawn_file_actions_addchdir_np`'s macOS >= 10.15 requirement
+was already called out in a `process.cpp` comment before this review.
+`extern char** environ` (used in `process.cpp`/`tor_locator.cpp`) is the
+correct pattern for macOS specifically because this project only ever
+builds plain executables — Apple's documented `_NSGetEnviron()`
+requirement applies to dylibs/bundles, not this case. Every dependency's
+vcpkg port (`liboqs`, `ftxui`, `libsodium`, `liblzma`) supports `osx`
+without restriction — it's vcpkg's most mature non-Linux, non-Windows
+target. Nothing found needs fixing, but this is a reviewed-by-hand claim,
+not a "confirmed working" one — re-verify with a real build on an actual
+Mac when one becomes available, the same honesty standard already applied
+to the sandboxed onion-service-rendezvous gap elsewhere in this file.
+
 ## Architecture
 
 ### Implemented — `src/crypto/`
