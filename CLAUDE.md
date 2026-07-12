@@ -1540,10 +1540,17 @@ worth wiring into CI for this project's size) — re-verify by hand after
 any change to `src/tui/` the way `net/`'s real-Tor exercises are
 re-verified by hand.
 
-**Tor lifecycle status line/`T` shortcut specifically still needs its own
-real-Tor hand-verification pass** (see the `core::TorLifecycle`
-re-verification note under `src/net/`/`src/core/` above) — the
-pseudo-terminal exercise above predates this feature.
+**Tor lifecycle status line/`T` shortcut — now verified against real Tor
+over an actual pseudo-terminal** (using `pyte`, inspecting both the
+rendered text and the actual terminal-buffer foreground color, not just a
+visual read): starting from "Tor: not detected — press T to launch"
+(default color), pressing `T` transitions to "Tor: tor bootstrapping: 0%
+— Starting" in yellow, and — via a real `TorLifecycle`-launched Tor
+process — to "Tor: tor is ready (launched by Rootless)" in green shortly
+after. Confirms the color-coding logic (`tor_status_color()`'s
+substring-match idiom), the background-thread handoff, and the `T`
+shortcut itself all work correctly end-to-end, not just that the code
+compiles.
 
 **Persistent identity setup and contacts, verified over real
 pseudo-terminals** (using `pyte`, a proper terminal emulator, after an
