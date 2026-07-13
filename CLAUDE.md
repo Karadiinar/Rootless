@@ -1488,20 +1488,28 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
     `kPinnedTorKeyringBytes`, the actual TOFU/cross-publication-pinned
     trust anchor, a direct application of "Future: self-distribution and
     trust bootstrapping" below to Tor's own release keys instead of
-    Rootless's. **Currently placeholder data —
-    `kUsingPlaceholderSigningKeys` is `true`.** An automated web
-    search performed while authoring this feature returned a "Tor
-    signing key fingerprint" that was the wrong length for a real
-    OpenPGP v4 fingerprint (41 hex chars instead of 40) — exactly the
-    class of silent corruption a security-critical trust anchor must
-    never absorb from an LLM-summarized source, so real keys were
-    deliberately left unpopulated rather than risk shipping a plausible-
-    looking wrong one. `net::verify_tor_release_signature()` (below)
-    unconditionally returns `ToolNotFound` while this flag is `true` — a
-    deliberate fail-closed consequence, not a bug: **do not flip it until
-    a human has cross-checked real fingerprints against Tor Project's own
-    published signing-keys page and dearmored them into
-    `kPinnedTorKeyringBytes` by hand.**
+    Rootless's. **Populated with real data
+    (`kUsingPlaceholderSigningKeys = false`), sourced and verified
+    2026-07-13.** An automated web *search* performed earlier while
+    authoring this feature returned a "Tor signing key fingerprint" that
+    was the wrong length for a real OpenPGP v4 fingerprint (41 hex chars
+    instead of 40) — exactly the class of silent corruption a security-
+    critical trust anchor must never absorb, so that attempt was thrown
+    out rather than trusted. The real data instead came from directly
+    fetching Tor Project's own verification page (not a search summary),
+    cross-checking each fingerprint against a live key with a matching
+    `@torproject.org` UID on `keys.openpgp.org`, and locally computing
+    each key's actual fingerprint via a real `gpg --import` rather than
+    trusting the armored block's embedded (non-authoritative) `Comment:`
+    text — which is how Alexander Faeroy's listed fingerprint was
+    confirmed to be a dedicated signing *subkey* rather than his primary
+    key (see this file's own header comment for the full trace, including
+    that the resulting keyring was then verified end-to-end via `gpgv`
+    against a real, live Tor release, `tor-0.4.9.11.tar.gz`, and its
+    checksum confirmed via `sha256sum -c`). **Still worth re-checking by
+    hand at any point real doubt arises, or if Tor Project ever rotates
+    these keys** — this file records how the data was obtained, not a
+    promise it stays correct forever unattended.
   - `net/tor_provenance.{hpp,cpp}` — `verify_tor_release_signature()`,
     the Tor-specific policy layer: writes `kPinnedTorKeyringBytes` to a
     short-lived scratch temp file (same one-shot-temp-file precedent as
@@ -1580,9 +1588,16 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
 
   Test coverage: `self_path_test`, `gpg_verify_test` (ephemeral test-only
   keypair, skips gracefully if `gpg`/`gpgv` aren't installed),
-  `tor_signing_keys_test` (format sanity, always runs even against
-  placeholder data), `tor_locator_bundled_test` (search-order/gating via
-  `exe_dir_override`/`cache_dir_override` test seams), `http_fetch_test`
+  `tor_signing_keys_test` (format sanity, always runs; plus, now that real
+  keys are populated, dearmors each armored key at test time and confirms
+  its `fingerprint_hex` is among that key's real computed fingerprints —
+  primary or subkey — and that the combined dearmor byte-matches
+  `kPinnedTorKeyringBytes`, catching the "two representations of the same
+  key drifted apart" risk), `tor_locator_bundled_test` (search-order/
+  gating via `exe_dir_override`/`cache_dir_override` test seams, including
+  a genuine Valid/InvalidSignature pair using the real
+  `tor-0.4.9.11.tar.gz.sha256sum`/`.asc` fixture captured while sourcing
+  the keys above — no network access needed at test time), `http_fetch_test`
   (protocol-restriction and failure-reporting paths — real body-retrieval/
   timeout behavior against a live HTTPS endpoint is manual-only, since
   `http_fetch()`'s HTTPS-only restriction makes a plaintext local fixture
@@ -2075,13 +2090,11 @@ was always out of scope for that pass:
   tooling, never at C++ build time; `CMakeLists.txt` and the existing
   vcpkg/pkg-config/`FetchContent` dependency resolution stay untouched by
   it (curl was added for the *runtime* fetch client, a separate concern).
-- **Real Tor Project signing keys.** `net/tor_signing_keys.hpp` still
-  holds placeholder data (`kUsingPlaceholderSigningKeys = true`) — see
-  that file's own banner comment and the write-up above for why an
-  automated web-sourced fingerprint was deliberately rejected rather than
-  trusted. Populating this for real, by hand, against Tor Project's own
-  published signing-keys page, is a prerequisite before either
-  provisioning path can ever actually succeed against a genuine release.
+- ~~Real Tor Project signing keys~~ — **done.** `net/tor_signing_keys.hpp`
+  now holds real, verified data (`kUsingPlaceholderSigningKeys = false`);
+  see the write-up above for the sourcing/cross-verification trace. What's
+  left in this category is only routine maintenance: re-check by hand if
+  Tor Project ever rotates these keys.
 - **Archive extraction.** Tor Project's real Expert Bundle is a
   `.tar.gz`/`.zip`, not a raw binary; `core::TorProvisioner` currently
   expects the fetch URL to already serve an extracted binary + signature.

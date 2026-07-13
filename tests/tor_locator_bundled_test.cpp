@@ -1,3 +1,4 @@
+#include "net/gpg_verify.hpp"
 #include "net/tor_locator.hpp"
 
 #include <unistd.h>
@@ -11,17 +12,23 @@
 // Pure-logic coverage of find_provisioned_tor_binary()'s search-order/
 // gating via its exe_dir_override/cache_dir_override test seams — the "new
 // prepended bundled-path candidate needs its own test coverage designed
-// from scratch" item from the implementation plan. Does not exercise the
-// InvalidSignature-diagnostic-fires case: net/tor_signing_keys.hpp still
-// contains placeholder data (see its own banner comment), so
-// net::verify_tor_release_signature() always returns ToolNotFound right
-// now regardless of what a candidate's .asc file actually contains — this
-// test instead confirms that case degrades silently (no diagnostic, no
-// false match) rather than mis-firing the loud tampering warning. Once
-// real signing keys are populated (tracked by tor_signing_keys_test.cpp's
-// own placeholder gate), extend this file with a genuine
-// signed-vs-tampered candidate pair to exercise Valid/InvalidSignature for
-// real.
+// from scratch" item from the implementation plan.
+//
+// The Valid/InvalidSignature cases below use a real, small, already-
+// obtained artifact as a fixture rather than fetching anything at test
+// time: Tor Project's own tor-0.4.9.11.tar.gz.sha256sum file and its
+// genuine detached .sha256sum.asc signature (both under ~800 bytes),
+// captured while populating net/tor_signing_keys.hpp's real key data —
+// see that file's own header comment for the full provenance/cross-check
+// story. find_provisioned_tor_binary() doesn't care what a "binary"
+// candidate's content actually is, only that it matches its accompanying
+// .asc, so this real signed-checksum pair works as a genuine end-to-end
+// fixture without needing network access or a real Tor binary in this
+// test. Gated behind find_gpgv_binary() being available, same honesty
+// precedent as gpg_verify_test.cpp — without gpgv,
+// verify_tor_release_signature() can only ever return ToolNotFound, which
+// makes every candidate here indistinguishable from "nothing provisioned"
+// regardless of whether its .asc is genuine or garbage.
 
 namespace {
 
@@ -36,6 +43,32 @@ void make_executable(const std::string& path) {
                                      std::filesystem::perms::owner_exec,
                                  std::filesystem::perm_options::replace);
 }
+
+// Tor Project's real tor-0.4.9.11.tar.gz.sha256sum file, verbatim.
+constexpr const char* kRealSignedContent = "2e6c1720118c812acf0079fd47cf91b6bfaba5d766c321c4d3d2a28d6a11a8ed  "
+                                           "tor-0.4.9.11.tar.gz\n";
+
+// Its genuine detached signature (co-signed by David Goulet and Alexander
+// Faeroy — both, in this release), verbatim.
+constexpr const char* kRealSignature = R"SIG(-----BEGIN PGP SIGNATURE-----
+
+iQEzBAABCAAdFiEEt0QX7d8irJ+ekPSRQuhqKhH0jTYFAmo9brAACgkQQuhqKhH0
+jTbWQgf8ClygEYk9BiizodvEJFF705iLa9JO90pYVwtVRUFPCOzMkE1A6jiYmFNV
+rmuBPcr++h5u2gthmd2dIYL7XnDYbshZRLylH9jyktudvlhtaVmtpMltT6N+vY2d
+/ktRLPGqeVVevgysn6sx5tVvTVdBcvdVnrVpQ0Fn97cfWgFVMIYSIfscG+zPAe40
+eBEMRB03LzgotnNz+pp3QHN+kjLy+vP7UaS6+WhvWHzFs3VZYU0LqTAV4se3/C77
+Sa4GZp66blB0GdBN6d7ehvPfs+355TVsSysodhl147M5S2BW6QGNPZe8e7DMuF3+
+iFbvCPms6KnobOX1meyc0BazdqsLSg==
+=06uJ
+-----END PGP SIGNATURE-----
+-----BEGIN PGP SIGNATURE-----
+
+iHUEABYKAB0WIQRRQQJFTQqH2wdnoeu+agUxwYqReQUCaj2vUQAKCRC+agUxwYqR
+eSHeAPwMbVO6SQWdJQqksGd7afRZ6vdHn8O8JUkniptqEXWCbAEApyCYx+NRzezx
+6p3LrKB7Pd+MYFXNO6XSlUsIZPkhbQ8=
+=U7vI
+-----END PGP SIGNATURE-----
+)SIG";
 
 } // namespace
 
@@ -67,25 +100,50 @@ int main() {
     assert(!find_provisioned_tor_binary(diagnostic, exe_dir, cache_dir).has_value());
     assert(diagnostic_count == 0);
 
-    // A binary AND a (garbage) signature both exist — verification is
-    // attempted, but net/tor_signing_keys.hpp's placeholder data means it
-    // can never succeed right now; this must degrade to ToolNotFound
-    // (silent skip), not a false InvalidSignature diagnostic.
+    if (!find_gpgv_binary().has_value()) {
+        std::printf("skipped: gpgv not available — Valid/InvalidSignature cases need it (see this file's own "
+                    "header comment); ToolNotFound makes every candidate look identically absent\n");
+        std::filesystem::remove_all(scratch);
+        std::printf("all tests passed\n");
+        return 0;
+    }
+
+    // A binary with a genuinely garbage signature alongside it — now that
+    // net/tor_signing_keys.hpp holds real keys, this is a real, loud
+    // InvalidSignature: the diagnostic callback MUST fire.
     write_file(exe_dir + "/tor/tor.asc", "not a real signature either");
 
     diagnostic_count = 0;
     assert(!find_provisioned_tor_binary(diagnostic, exe_dir, cache_dir).has_value());
-    assert(diagnostic_count == 0);
+    assert(diagnostic_count == 1);
+
+    // Replace the exe-dir candidate with the real signed-checksum fixture
+    // and its real signature — a genuine Valid case, end to end, no
+    // network access needed.
+    write_file(exe_dir + "/tor/tor", kRealSignedContent);
+    make_executable(exe_dir + "/tor/tor");
+    write_file(exe_dir + "/tor/tor.asc", kRealSignature);
+
+    diagnostic_count = 0;
+    std::optional<std::string> found = find_provisioned_tor_binary(diagnostic, exe_dir, cache_dir);
+    assert(found.has_value());
+    assert(*found == exe_dir + "/tor/tor");
+    assert(diagnostic_count == 0); // a real match is not a diagnostic-worthy event
 
     // The cache-dir candidate is checked independently of the exe-dir one
     // — same file layout, directly under cache_dir (no "tor" subdirectory,
-    // unlike the exe-dir candidate).
-    write_file(cache_dir + "/tor", "not a real tor binary, just a test fixture");
+    // unlike the exe-dir candidate) — and only reached when the exe-dir
+    // one is absent.
+    std::string exe_dir_empty = scratch + "/exe_empty";
+    std::filesystem::create_directories(exe_dir_empty);
+    write_file(cache_dir + "/tor", kRealSignedContent);
     make_executable(cache_dir + "/tor");
-    write_file(cache_dir + "/tor.asc", "not a real signature either");
+    write_file(cache_dir + "/tor.asc", kRealSignature);
 
     diagnostic_count = 0;
-    assert(!find_provisioned_tor_binary(diagnostic, exe_dir, cache_dir).has_value());
+    std::optional<std::string> found_in_cache = find_provisioned_tor_binary(diagnostic, exe_dir_empty, cache_dir);
+    assert(found_in_cache.has_value());
+    assert(*found_in_cache == cache_dir + "/tor");
     assert(diagnostic_count == 0);
 
     std::filesystem::remove_all(scratch);
