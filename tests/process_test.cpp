@@ -24,7 +24,13 @@ int main() {
 #else
     std::string long_lived_binary = "/bin/sleep";
     std::vector<std::string> long_lived_args = {"sleep", "30"};
+#ifdef __APPLE__
+    // macOS has /bin/sleep but ships true at /usr/bin/true — /bin/true
+    // doesn't exist there (posix_spawn fails with ENOENT).
+    std::string short_lived_binary = "/usr/bin/true";
+#else
     std::string short_lived_binary = "/bin/true";
+#endif
     std::vector<std::string> short_lived_args = {"true"};
     std::string working_dir = "/tmp";
 #endif

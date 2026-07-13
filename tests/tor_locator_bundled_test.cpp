@@ -36,6 +36,20 @@
 
 namespace {
 
+// find_provisioned_tor_binary() searches for the platform binary name and
+// composes candidate paths with the platform separator (see
+// tor_locator.cpp's kBinaryName/kDirSeparator) — fixture filenames and
+// expected-path assertions here must match both exactly, or on Windows
+// every candidate silently looks absent (caught by CI's first real-MSVC
+// run).
+#ifdef _WIN32
+constexpr const char* kTorName = "tor.exe";
+constexpr const char* kSep = "\\";
+#else
+constexpr const char* kTorName = "tor";
+constexpr const char* kSep = "/";
+#endif
+
 // MSVC has no unistd.h/getpid; mingw's unistd.h shim hid this until the
 // first real-MSVC CI build.
 long current_pid() {
@@ -106,9 +120,10 @@ int main() {
 
     // A binary exists in <exe_dir>/tor/ but with no signature alongside it
     // — still silent, never even reaches verification.
+    std::string exe_candidate = exe_dir + kSep + "tor" + kSep + kTorName;
     std::filesystem::create_directories(exe_dir + "/tor");
-    write_file(exe_dir + "/tor/tor", "not a real tor binary, just a test fixture");
-    make_executable(exe_dir + "/tor/tor");
+    write_file(exe_candidate, "not a real tor binary, just a test fixture");
+    make_executable(exe_candidate);
 
     diagnostic_count = 0;
     assert(!find_provisioned_tor_binary(diagnostic, exe_dir, cache_dir).has_value());
@@ -125,7 +140,7 @@ int main() {
     // A binary with a genuinely garbage signature alongside it — now that
     // net/tor_signing_keys.hpp holds real keys, this is a real, loud
     // InvalidSignature: the diagnostic callback MUST fire.
-    write_file(exe_dir + "/tor/tor.asc", "not a real signature either");
+    write_file(exe_candidate + ".asc", "not a real signature either");
 
     diagnostic_count = 0;
     assert(!find_provisioned_tor_binary(diagnostic, exe_dir, cache_dir).has_value());
@@ -134,14 +149,14 @@ int main() {
     // Replace the exe-dir candidate with the real signed-checksum fixture
     // and its real signature — a genuine Valid case, end to end, no
     // network access needed.
-    write_file(exe_dir + "/tor/tor", kRealSignedContent);
-    make_executable(exe_dir + "/tor/tor");
-    write_file(exe_dir + "/tor/tor.asc", kRealSignature);
+    write_file(exe_candidate, kRealSignedContent);
+    make_executable(exe_candidate);
+    write_file(exe_candidate + ".asc", kRealSignature);
 
     diagnostic_count = 0;
     std::optional<std::string> found = find_provisioned_tor_binary(diagnostic, exe_dir, cache_dir);
     assert(found.has_value());
-    assert(*found == exe_dir + "/tor/tor");
+    assert(*found == exe_candidate);
     assert(diagnostic_count == 0); // a real match is not a diagnostic-worthy event
 
     // The cache-dir candidate is checked independently of the exe-dir one
@@ -149,15 +164,16 @@ int main() {
     // unlike the exe-dir candidate) — and only reached when the exe-dir
     // one is absent.
     std::string exe_dir_empty = scratch + "/exe_empty";
+    std::string cache_candidate = cache_dir + kSep + kTorName;
     std::filesystem::create_directories(exe_dir_empty);
-    write_file(cache_dir + "/tor", kRealSignedContent);
-    make_executable(cache_dir + "/tor");
-    write_file(cache_dir + "/tor.asc", kRealSignature);
+    write_file(cache_candidate, kRealSignedContent);
+    make_executable(cache_candidate);
+    write_file(cache_candidate + ".asc", kRealSignature);
 
     diagnostic_count = 0;
     std::optional<std::string> found_in_cache = find_provisioned_tor_binary(diagnostic, exe_dir_empty, cache_dir);
     assert(found_in_cache.has_value());
-    assert(*found_in_cache == cache_dir + "/tor");
+    assert(*found_in_cache == cache_candidate);
     assert(diagnostic_count == 0);
 
     std::filesystem::remove_all(scratch);

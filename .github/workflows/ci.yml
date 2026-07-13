@@ -122,7 +122,22 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsodium-dev liblzma-dev libcurl4-openssl-dev pkg-config ninja-build
+          sudo apt-get install -y liblzma-dev libcurl4-openssl-dev pkg-config ninja-build
+
+      # Not apt: Ubuntu 24.04 packages libsodium 1.0.18, older than the
+      # 1.0.19 minimum (crypto_kdf_hkdf_sha256_* doesn't exist there — see
+      # CMakeLists.txt's version constraint). Build the official stable
+      # tarball; pkg-config picks it up from /usr/local, which is still the
+      # resolution path this job exists to exercise.
+      - name: Build libsodium from source
+        run: |
+          curl -fsSLO https://download.libsodium.org/libsodium/releases/LATEST.tar.gz
+          tar xzf LATEST.tar.gz
+          cd libsodium-stable
+          ./configure
+          make -j"$(nproc)"
+          sudo make install
+          sudo ldconfig
 
       - name: Install liboqs via vcpkg (classic mode)
         run: |

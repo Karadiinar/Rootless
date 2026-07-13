@@ -1,6 +1,11 @@
 function(rootless_add_test name)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE rootless_core)
+    if(MSVC)
+        # Keep a failing assert()/abort() from hanging headless CI in a
+        # blocking debug-CRT dialog — see msvc_abort_dialog.h.
+        target_compile_options(${name} PRIVATE "/FI${CMAKE_CURRENT_SOURCE_DIR}/msvc_abort_dialog.h")
+    endif()
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 

@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -168,7 +169,10 @@ int main() {
 
     // Case (1): happy path.
     {
-        std::string cookie_path = "/tmp/rootless_test_safecookie_cookie";
+        // temp_directory_path(), not a hardcoded "/tmp" — see
+        // tor_controller_cookie_auth_test.cpp's comment (Windows).
+        std::string cookie_path =
+            std::filesystem::temp_directory_path().string() + "/rootless_test_safecookie_cookie";
         std::array<unsigned char, 32> cookie_bytes{};
         randombytes_buf(cookie_bytes.data(), cookie_bytes.size());
         {
@@ -191,7 +195,8 @@ int main() {
     // Case (2): rejection path — a bad SERVERHASH must make authenticate()
     // throw, with no AUTHENTICATE ever sent.
     {
-        std::string cookie_path = "/tmp/rootless_test_safecookie_cookie_bad";
+        std::string cookie_path =
+            std::filesystem::temp_directory_path().string() + "/rootless_test_safecookie_cookie_bad";
         std::array<unsigned char, 32> cookie_bytes{};
         randombytes_buf(cookie_bytes.data(), cookie_bytes.size());
         {

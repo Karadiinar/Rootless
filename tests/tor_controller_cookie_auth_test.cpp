@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -61,7 +62,11 @@ int main() {
 
     using namespace rootless::net;
 
-    std::string cookie_path = "/tmp/rootless_test_cookie";
+    // Not a hardcoded "/tmp": that resolves to <current drive>:\tmp on
+    // Windows, which typically doesn't exist — the cookie silently never
+    // got written and the client's read then failed (caught by CI's
+    // first real-MSVC run; Wine's Z: drive mapping had hidden it).
+    std::string cookie_path = std::filesystem::temp_directory_path().string() + "/rootless_test_cookie";
     std::array<unsigned char, 32> cookie_bytes{};
     randombytes_buf(cookie_bytes.data(), cookie_bytes.size());
     {
