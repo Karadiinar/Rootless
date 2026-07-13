@@ -17,7 +17,10 @@ if(unofficial-sodium_FOUND)
     set(SODIUM_TARGET unofficial-sodium::sodium)
 else()
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+    # >= 1.0.19: crypto_kdf_hkdf_sha256_* (crypto/kdf.cpp) doesn't exist
+    # before that — Ubuntu 24.04's packaged 1.0.18 fails at compile time
+    # otherwise, so fail loudly at configure time instead.
+    pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET "libsodium >= 1.0.19")
     set(SODIUM_TARGET PkgConfig::SODIUM)
 endif()
 

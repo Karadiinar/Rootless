@@ -1,6 +1,10 @@
 #include "net/http_fetch.hpp"
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -22,6 +26,20 @@
 // logic worth asserting automatically without any network access, is that
 // the protocol restriction and basic failure-reporting paths work.
 
+namespace {
+
+// MSVC has no unistd.h/getpid; mingw's unistd.h shim hid this until the
+// first real-MSVC CI build.
+long current_pid() {
+#ifdef _WIN32
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
+} // namespace
+
 int main() {
     using namespace rootless::net;
 
@@ -29,7 +47,7 @@ int main() {
     // curl rejects the URL scheme itself before attempting any connection.
     {
         std::string out = std::filesystem::temp_directory_path().string() + "/rootless_http_fetch_test_http_" +
-                          std::to_string(::getpid());
+                          std::to_string(current_pid());
         HttpFetchResult result = http_fetch("http://127.0.0.1:1/irrelevant", out, 2000);
         assert(!result.ok);
         assert(!std::filesystem::exists(out));
@@ -47,7 +65,7 @@ int main() {
     // behind on failure.
     {
         std::string out = std::filesystem::temp_directory_path().string() + "/rootless_http_fetch_test_refused_" +
-                          std::to_string(::getpid());
+                          std::to_string(current_pid());
         HttpFetchResult result = http_fetch("https://127.0.0.1:1/irrelevant", out, 2000);
         assert(!result.ok);
         assert(!result.error.empty());
@@ -57,7 +75,7 @@ int main() {
     // A malformed URL is rejected immediately.
     {
         std::string out = std::filesystem::temp_directory_path().string() + "/rootless_http_fetch_test_malformed_" +
-                          std::to_string(::getpid());
+                          std::to_string(current_pid());
         HttpFetchResult result = http_fetch("not a url at all", out, 2000);
         assert(!result.ok);
         assert(!std::filesystem::exists(out));

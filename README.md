@@ -1,5 +1,7 @@
 # Rootless
 
+[![CI](https://github.com/Karadiinar/Rootless/actions/workflows/ci.yml/badge.svg)](https://github.com/Karadiinar/Rootless/actions/workflows/ci.yml)
+
 A decentralized, anonymous, fully encrypted chat client. No accounts, no
 servers, no history. Messages exist only in the RAM of the machines that are
 part of a conversation — close the app and they are gone.
@@ -61,7 +63,10 @@ vcpkg's toolchain file (see below).
 **macOS/Linux without vcpkg:** libsodium and liblzma are available from most
 system package managers (`brew install libsodium xz`,
 `apt install libsodium-dev liblzma-dev`, `emerge dev-libs/libsodium
-app-arch/xz-utils`, ...), picked up via `pkg-config`. liboqs has no such
+app-arch/xz-utils`, ...), picked up via `pkg-config`. libsodium must be
+**>= 1.0.19** (the HKDF API this project uses is newer than the 1.0.18
+that Ubuntu up to 24.04 packages — build it
+[from source](https://doc.libsodium.org/installation) or use vcpkg there). liboqs has no such
 fallback wired up yet — use vcpkg for it even on macOS/Linux, or install it
 yourself and add a `find_package`/`pkg-config` path for it in
 `CMakeLists.txt`.

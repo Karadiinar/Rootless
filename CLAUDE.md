@@ -124,6 +124,17 @@ Run a single test binary directly (faster iteration than going through ctest):
 ./build/tests/double_ratchet_test
 ```
 
+CI (`.github/workflows/ci.yml`) runs on every push/PR to `master`: the
+vcpkg-manifest build + full ctest suite on `ubuntu-latest`, `windows-latest`
+(native MSVC — deliberately *not* the one-off mingw+Wine recipe used for
+the manual Windows verification described below), and `macos-latest`, plus
+a separate `linux-pkgconfig` job exercising the non-vcpkg fallback paths
+(system libsodium/liblzma/curl via pkg-config, FTXUI via FetchContent, only
+liboqs from a classic-mode vcpkg install found via `CMAKE_PREFIX_PATH`).
+Every test runs without real Tor or network access by design, so CI needs
+no special setup; the real-Tor manual verifications described throughout
+this file remain manual-only, unchanged.
+
 Run the REPL itself (see `src/main.cpp` — `/help` lists commands):
 
 ```sh
@@ -330,7 +341,23 @@ Every platform-conditional code path (`_WIN32` in `tcp_socket.cpp`,
 `MSVC` branches) had only ever been *read*, never actually compiled against
 a real Windows or macOS toolchain, until this pass.
 
-**Windows: genuinely verified via a mingw-w64 cross-build + Wine, not just
+**Windows: now built with real MSVC and fully tested in CI — 30/30 on
+`windows-latest` (Ninja + `x64-windows` vcpkg triplet) on every push.**
+The first-ever real-MSVC run caught four Windows-only bugs the earlier
+mingw+Wine pass below structurally couldn't (all in code added after that
+pass): four test files including `<unistd.h>` unconditionally (mingw
+ships a shim, MSVC doesn't), two tests hardcoding `/tmp` paths (Wine's
+`Z:` drive mapping resolved them; real Windows's nonexistent `C:\tmp`
+doesn't), `tor_locator_bundled_test` writing fixtures named `tor` where
+the locator searches `tor.exe`, and — the one genuine production bug —
+`gpg_verify.cpp`'s `--keyring` path failing GnuPG's key-resource URL
+parsing (see that entry below). Also from that debugging:
+`tests/msvc_abort_dialog.h` (force-included via `/FI`, MSVC only) keeps a
+failing `assert()`/`abort()` from hanging headless CI in a blocking
+debug-CRT dialog — without it, every one of those failures manifested as
+a silent 120s timeout with its message swallowed.
+
+**The original manual verification: a mingw-w64 cross-build + Wine, not just
 reviewed.** `x86_64-w64-mingw32-g++`/`wine64` are both available in this
 dev environment, and vcpkg has real mingw triplets — used
 `x64-mingw-dynamic` specifically, since `liboqs`'s `vcpkg.json` declares
@@ -393,9 +420,18 @@ unrelated to whether Rootless's own code compiles or links correctly
 with `-DVCPKG_APPLOCAL_DEPS=OFF` plus a `WINEPATH` pointed at vcpkg's
 `bin/` directory instead of copying DLLs at all.
 
-**macOS: reviewed by hand, not build-verified — no cross-toolchain
-available in this environment (no osxcross, no Apple SDK), and using one
-without a real Mac would be improper regardless.** Every `__APPLE__`
+**macOS: now built and tested for real in CI — 30/30 on `macos-latest`
+(arm64, AppleClang, vcpkg) on every push.** The first-ever macOS build
+compiled cleanly and caught exactly one bug, in a test not production:
+`process_test` used `/bin/true`, which doesn't exist on macOS (`true`
+lives at `/usr/bin/true` there; `sleep` genuinely is in `/bin` on both).
+What CI does *not* cover — real-Tor onion-service flows and the manual
+TUI/pty exercises — remains manual-only on macOS exactly as on Linux, so
+the hand-review below still stands for those parts.
+
+**The original review, before CI existed: by hand, not build-verified — no
+cross-toolchain available in this environment (no osxcross, no Apple SDK),
+and using one without a real Mac would be improper regardless.** Every `__APPLE__`
 branch (`~/Library/Application Support/Rootless/` for
 `identity_store.cpp`/`contact_store.cpp`, `~/Library/Caches/Rootless/tor`
 for `tor_lifecycle.cpp`) matches real Apple platform conventions, and
@@ -1655,6 +1691,24 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
     essentially never present by default on Windows; both call sites fail
     closed (`GpgVerificationStatus::ToolNotFound`) in that case rather
     than skipping verification.
+
+    **Real bug, now fixed — read this before passing gpgv an absolute
+    `--keyring` path on Windows.** GnuPG's key-resource parser rejects
+    any `--keyring` name containing a colon as an "invalid key resource
+    URL" (reproduced byte-for-byte with Linux gpgv and a deliberately
+    colon-containing path — shared GnuPG behavior, not an MSYS quirk),
+    and on Windows *every* absolute path carries a drive-letter colon —
+    so verification failed closed on genuinely valid signatures on any
+    machine whose gpgv came from Git for Windows (the common case).
+    Caught by CI's first real-MSVC run, diagnosed with a temporary
+    CI debug step re-running gpgv with stderr visible. The fix:
+    `verify_detached_signature()` on Windows runs gpgv with its working
+    directory set to the keyring's parent and passes
+    `--keyring ./<filename>` — the `./` is load-bearing (GnuPG resolves
+    slash-free keyring names against its homedir, not the cwd). The
+    signature/data files stay absolute (forward-slashed): they're opened
+    as plain files, not key resources, confirmed directly — gpgv read
+    them even while the keyring resource failed.
   - `net/tor_signing_keys.hpp` — `kPinnedTorSigningKeys`/
     `kPinnedTorKeyringBytes`, the actual TOFU/cross-publication-pinned
     trust anchor, a direct application of "Future: self-distribution and
@@ -2323,10 +2377,11 @@ fetching Tor Project's official signed Tor over HTTPS, both real-GPG-
 verified before ever being trusted. What's genuinely still unbuilt, and
 was always out of scope for that pass:
 
-- **A real release/CI pipeline** that actually produces the bundled
+- **A real release pipeline** that actually produces the bundled
   `tor/` directory contents and hosts `core::TorProvisioner`'s fetch
-  target — this repo has zero CI/release tooling today (see the
-  still-open CI roadmap item). The fetch/verify step belongs in release
+  target — build/test CI now exists (`.github/workflows/ci.yml`, see
+  Commands above), but release tooling still doesn't: nothing packages,
+  signs, or publishes anything. The fetch/verify step belongs in release
   tooling, never at C++ build time; `CMakeLists.txt` and the existing
   vcpkg/pkg-config/`FetchContent` dependency resolution stay untouched by
   it (curl was added for the *runtime* fetch client, a separate concern).
