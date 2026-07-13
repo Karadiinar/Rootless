@@ -574,13 +574,34 @@ invariant below.
   unrecoverable, the same tradeoff every Double Ratchet implementation
   makes.
 
-- **`padding.{hpp,cpp}`** — `pad()`/`unpad()`, padding plaintext to a fixed
-  bucket (256B/1KB/4KB/16KB/64KB, then multiples of 64KB beyond that)
-  before it reaches `DoubleRatchet::encrypt()`. Blinds ciphertext-length
-  traffic analysis — a real capability of a mass-surveillance adversary
-  even without breaking any encryption — but only if applied to *every*
-  message uniformly (text and images alike); don't special-case it away
-  for "small" messages.
+- **`padding.{hpp,cpp}`** — `pad()`/`unpad()`, padding *every* post-handshake
+  message plaintext to a single fixed size (`kUniformPlaintextSize`, 16 KiB)
+  before it reaches `DoubleRatchet::encrypt()`. Because the cascade cipher's
+  and the ratchet header's per-message overhead is itself constant for a
+  constant-size input, **every data frame on the wire is byte-for-byte
+  identical in size** — a file-transfer chunk is indistinguishable in size
+  from a one-word chat message. Blinds ciphertext-length traffic analysis, a
+  real capability of a mass-surveillance adversary even without breaking any
+  encryption. `pad()` throws if a plaintext exceeds `kMaxUnpaddedSize`
+  (`kUniformPlaintextSize - 4`); a caller with more data than that must split
+  it across frames (file transfer already does — see `kFileChunkSize` below;
+  an over-long single text message is rejected rather than sent at a
+  distinguishable size).
+
+  **This replaced the earlier size-*bucket* scheme (256B/1KB/4KB/16KB/64KB,
+  then 64KB multiples), deliberately — see the "Traffic-analysis honesty
+  callout" under `session.{hpp,cpp}` for the full decision.** Buckets blinded
+  a message's *exact* length but still leaked which bucket it fell into, and
+  a multi-MB file chunk landed in buckets ordinary chat never reaches, so a
+  run of them signalled "a bulk transfer is happening." One universal size
+  removes that channel. **Honest residual, not closed by this:** uniform
+  frame *size* is not uniform frame *rate* — a bulk transfer is still a rapid
+  burst of many frames where chat is the occasional single frame, so volume/
+  timing still reveal "a large transfer is in progress." Fully closing that
+  needs constant-rate cover traffic (deliberately out of scope — it conflicts
+  badly with running over Tor). Don't "reoptimize" small messages back into
+  smaller frames for bandwidth: that reintroduces the exact size channel this
+  scheme exists to remove.
 
 - **`compression.{hpp,cpp}`** — `compress_chunk()`/`decompress_chunk()`,
   lossless compression for file transfer (`core/file_transfer.hpp`),
@@ -1007,17 +1028,41 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   exactly (serialize an envelope, then the same pad+encrypt+send_frame
   tail, now shared via a private `send_serialized_envelope()` helper).
 
-  **Traffic-analysis honesty callout.** `pad()`'s bucket scheme
+  **Traffic-analysis: uniform frame size (implemented) — decision made,
+  no longer a deferred gap.** The earlier size-*bucket* scheme
   (256B/1KB/4KB/16KB/64KB, then 64KB multiples) was designed for "text and
-  tiny images." A multi-MB `FileChunk` envelope blows straight past that
-  regime — a network observer watching only padded-frame sizes (never
-  decrypting anything) can tell "a bulk file transfer just started" from
-  seeing several ~`kFileChunkSize`-bucketed frames in a row, even though
-  the exact byte count within that bucket stays hidden. This is a real,
-  deliberately-deferred gap, not something silently accepted as fine — a
-  proper fix (one universal frame size for every message, file chunks
-  included) directly conflicts with wanting an I/O-efficient chunk size for
-  large files, so it isn't a quick follow-up.
+  tiny images," and a multi-MB `FileChunk` envelope blew straight past that
+  regime: a network observer watching only padded-frame sizes (never
+  decrypting anything) could tell "a bulk file transfer just started" from
+  seeing several huge-bucketed frames in a row. This has now been **fixed
+  the direct way** — `crypto::pad()` pads *every* post-handshake message to
+  one single `kUniformPlaintextSize` (16 KiB), so after the cascade cipher's
+  and ratchet header's constant per-message overhead, **every data frame is
+  byte-for-byte the same size on the wire** (verified end to end by
+  `session_manager_file_transfer_test.cpp`'s scenario (d): a real
+  incompressible file at the *default* `kFileChunkSize` round-trips through
+  the actual pad/encrypt path, which would throw at send time if a full
+  chunk didn't fit one frame). The accepted cost, taken deliberately: a file
+  is no longer moved in large I/O-efficient chunks — `core::kFileChunkSize`
+  is now *derived* from `crypto::kMaxUnpaddedSize` (~16 KiB, not the former
+  8 MiB), so there are many more frames per file and much less context per
+  `compress_chunk()` call; and every tiny chat message costs a full uniform
+  frame. 16 KiB is a single named constant balancing per-message wire cost
+  against frames-per-file, easy to retune.
+
+  **Honest residual, explicitly NOT closed by this:** uniform frame *size*
+  is not uniform frame *rate*. A bulk transfer is still a rapid burst of
+  many frames where chat is the occasional single frame, so an observer can
+  still infer "a large transfer is in progress" from volume/timing alone.
+  Fully closing that needs constant-rate cover traffic, which is deliberately
+  out of scope (it conflicts badly with running over Tor and with this being
+  a manually-formed mesh of a handful of peers). This change closes the
+  frame-*size* channel; it does not claim to close the volume/timing channel.
+  Handshake frames (`ResponderHello`/`InitiatorHello`) are intentionally
+  *not* padded to this size — they're variable-length, one-time, and precede
+  any `pad()` call; an observer already knows a connection is being
+  established from the Tor circuit itself, so uniform sizing only applies to
+  the ongoing post-handshake message stream, which is what `pad()` covers.
 
   **Handshake timeout + permanent send timeout (implemented).** Both
   factories take an optional `handshake_timeout_ms` (default
@@ -1544,9 +1589,17 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   across many messages) — the same "one file per concern" precedent as
   `padding.cpp` staying separate from `double_ratchet.cpp` in `crypto/`.
   `FileSender` reads the source file incrementally, `kFileChunkSize`
-  (8 MiB — see the frame-size accounting comment in the header) at a time,
-  compressing each chunk independently and updating a running
-  `crypto_generichash` (BLAKE2b-256) over the *original* bytes.
+  (now ~16 KiB — *derived* from `crypto::kMaxUnpaddedSize` minus the
+  worst-case `FileChunkEnvelope` overhead, so a whole chunk always fits one
+  uniform `crypto::pad()` frame; see the header comment and the
+  "Traffic-analysis: uniform frame size" callout under `session.{hpp,cpp}`
+  for why it's no longer 8 MiB) at a time, compressing each chunk
+  independently and updating a running `crypto_generichash` (BLAKE2b-256)
+  over the *original* bytes. **The much smaller chunk is a deliberate
+  consequence of the uniform-frame-size decision, not a regression to
+  restore:** enlarging it back toward 8 MiB for I/O/compression efficiency
+  would make file frames larger than chat frames again, reintroducing the
+  exact size-based traffic-analysis channel that change exists to remove.
   `FileReceiver` writes each chunk's decompressed bytes to disk as it
   arrives — never buffering a whole file in memory — and verifies the
   final chunk's `whole_file_hash` before reporting the transfer complete.

@@ -1,3 +1,4 @@
+#include "core/file_transfer.hpp"
 #include "core/identity.hpp"
 #include "core/session_manager.hpp"
 
@@ -169,6 +170,36 @@ int main() {
     in.close(); // must close before remove_all() below — Windows refuses to
                 // delete a file (or its parent directory tree) while a
                 // handle to it is still open, unlike POSIX
+
+    // (d) A real, incompressible, multi-chunk transfer at the DEFAULT
+    // production chunk size (no override) — the critical edge for the
+    // universal-frame-size change (crypto/padding.hpp): every real full-size
+    // FileChunk must still fit inside one crypto::pad() uniform frame. Random
+    // bytes force compress_chunk()'s kStored fallback, i.e. the worst-case
+    // envelope size. If kFileChunkSize were derived even one byte too large,
+    // send_file()'s pad() call would throw, tear the session down, and this
+    // file would never arrive — so a clean round trip here proves the
+    // derived size actually fits the frame, end to end, not just in theory.
+    std::vector<unsigned char> big(core::kFileChunkSize * 2 + 1234);
+    randombytes_buf(big.data(), big.size());
+    std::string big_path = (scratch / "incompressible.bin").string();
+    {
+        std::ofstream out(big_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(big.data()), static_cast<std::streamsize>(big.size()));
+    }
+
+    sender.send_file(big_path); // default kFileChunkSize — full-size chunks
+
+    assert(wait_until([&]() { return received.size() == 2; }, kTimeout));
+    const auto& big_received = received.events[1];
+    assert(big_received.peer_fingerprint == sender_fp);
+    assert(big_received.total_bytes == big.size());
+    std::ifstream big_in(big_received.save_path, std::ios::binary);
+    std::vector<unsigned char> big_roundtrip((std::istreambuf_iterator<char>(big_in)),
+                                             std::istreambuf_iterator<char>());
+    big_in.close();
+    assert(big_roundtrip.size() == big.size());
+    assert(big_roundtrip == big);
 
     fs::remove_all(scratch);
     std::printf("all tests passed\n");
