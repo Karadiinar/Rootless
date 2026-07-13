@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/envelope.hpp"
+#include "crypto/padding.hpp"
 
 #include <sodium.h>
 
@@ -12,14 +13,26 @@
 
 namespace rootless::core {
 
+// The largest a serialized FileChunkEnvelope's fixed (non-payload) fields
+// can be — the worst case being the *last* chunk, which additionally
+// carries the 32-byte whole_file_hash. Kept in lockstep with
+// serialize_file_chunk_envelope() in session.cpp:
+//   kind u8 (1) + transfer_id (16) + chunk_index u32 (4) + is_last u8 (1)
+//   + method u8 (1) + original_chunk_size u32 (4)
+//   + compressed_bytes length prefix (4) + whole_file_hash (32) = 63.
+constexpr std::size_t kFileChunkEnvelopeOverhead = 63;
+
 // How much of a file gets read, compressed, and sent as one FileChunk.
-// Chosen so the worst-case wire frame (compressed_bytes ~= this size, plus
-// envelope/ratchet/pad overhead) stays comfortably under net::kMaxFrameSize
-// (16 MiB) — see CLAUDE.md for the exact accounting. Large enough to give
-// crypto::compress_chunk()'s xz-extreme preset meaningful context per call,
-// small enough to keep the one transient per-chunk SecureBuffer allocation
-// (see session.cpp) modest relative to realistic RLIMIT_MEMLOCK limits.
-constexpr std::size_t kFileChunkSize = 8 * 1024 * 1024;
+// Derived so that even a completely incompressible chunk (compress_chunk()
+// falls back to kStored, i.e. compressed_bytes == original size) still fits,
+// envelope and all, inside ONE crypto::pad() uniform frame — the whole
+// point of the universal-frame-size change (see crypto/padding.hpp): a file
+// chunk must be the same size on the wire as every other message so it
+// isn't distinguishable by size. This is why it's ~16 KiB now, not the
+// former I/O-efficient 8 MiB; that trade was made deliberately (CLAUDE.md's
+// file-transfer traffic-analysis section). The cost: more frames per file
+// and much less context per compress_chunk() call.
+constexpr std::size_t kFileChunkSize = crypto::kMaxUnpaddedSize - kFileChunkEnvelopeOverhead;
 
 // NOTE — deliberate exception to this project's RAM-only guarantee: unlike
 // identity keys, ratchet/session state, and chat message text (which must
