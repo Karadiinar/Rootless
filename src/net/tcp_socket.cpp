@@ -242,6 +242,12 @@ void TcpSocket::set_send_timeout(std::uint32_t milliseconds) {
 }
 
 std::string TcpSocket::recv_line() {
+    // Only used against the local Tor control port, but "local" doesn't
+    // mean unhostile — any process could be squatting that port and feed an
+    // endless stream with no newline. Real control-port reply lines are a
+    // few hundred bytes at most; 64 KiB is the same shape of sanity bound
+    // as frame.cpp's kMaxFrameSize, scaled to a line protocol.
+    constexpr std::size_t kMaxLineLength = 64 * 1024;
     std::string line;
     unsigned char c = 0;
     while (true) {
@@ -250,6 +256,9 @@ std::string TcpSocket::recv_line() {
             break;
         }
         if (c != '\r') {
+            if (line.size() >= kMaxLineLength) {
+                throw std::runtime_error("line from peer exceeds the sanity bound");
+            }
             line.push_back(static_cast<char>(c));
         }
     }

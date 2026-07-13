@@ -217,6 +217,35 @@ int main() {
         assert(threw);
     }
 
+    // Negative case (c): a chunk claiming an implausibly large decompressed
+    // size (original_chunk_size is an attacker-controlled u32 off the wire).
+    // Must be rejected *before* decompress_chunk allocates a buffer of that
+    // size — a hostile peer must not be able to force a multi-gigabyte
+    // allocation from a tiny frame.
+    {
+        std::string source_path = (scratch / "neg_c.txt").string();
+        write_file(source_path, "small legitimate content\n");
+
+        core::FileSender sender = core::FileSender::open(source_path);
+        std::array<unsigned char, 16> transfer_id{};
+        randombytes_buf(transfer_id.data(), transfer_id.size());
+        core::FileReceiver receiver = core::FileReceiver::begin(sender.metadata(transfer_id), downloads_dir);
+
+        core::FileChunkEnvelope chunk = sender.next_chunk(transfer_id, 0);
+        assert(chunk.is_last);
+        // Leave the (tiny) compressed_bytes alone; only forge the declared
+        // decompressed size to a value far beyond any legitimate chunk.
+        chunk.original_chunk_size = 0xffffffffu;
+
+        bool threw = false;
+        try {
+            receiver.accept_chunk(chunk);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        assert(threw);
+    }
+
     fs::remove_all(scratch);
 
     std::printf("all tests passed\n");

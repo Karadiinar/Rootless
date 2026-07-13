@@ -65,7 +65,14 @@ std::vector<unsigned char> decompress_chunk(CompressionMethod method, const std:
     std::vector<unsigned char> out(original_size);
     std::size_t in_pos = 0;
     std::size_t out_pos = 0;
-    std::uint64_t memlimit = UINT64_MAX; // already bounded by the caller's chunk size, no separate limit needed here
+    // The decoder's memory use is driven by the dictionary size *declared
+    // inside the (attacker-supplied) stream header*, not by the input or
+    // output sizes — memlimit is liblzma's own defense against a hostile
+    // stream declaring a multi-gigabyte dictionary. Legitimate chunks come
+    // from kXzPreset above (64 MiB dictionary, ~65 MiB decoder footprint);
+    // 256 MiB leaves ample headroom over that while still bounding what a
+    // hostile peer can force us to allocate.
+    std::uint64_t memlimit = 256ull * 1024 * 1024;
 
     lzma_ret ret = lzma_stream_buffer_decode(&memlimit, 0, nullptr, compressed.data(), &in_pos, compressed.size(),
                                              out.data(), &out_pos, out.size());
