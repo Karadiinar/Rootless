@@ -99,6 +99,30 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure --timeout 120
 
+      # TEMPORARY diagnosis for tor_locator_bundled_test's Windows-only
+      # Valid-case failure: rerun the gpgv verification by hand, stderr
+      # visible, against the fixture files the failed test leaves behind.
+      # Remove once the root cause is fixed.
+      - name: Debug gpgv (temporary)
+        if: failure() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -x
+          ls "/c/Program Files/GnuPG/bin" 2>/dev/null || true
+          ls "/c/Program Files (x86)/GnuPG/bin" 2>/dev/null || true
+          which gpgv gpg || true
+          gpgv --version || true
+          gpg --version | head -3 || true
+          awk '/-----BEGIN PGP PUBLIC KEY BLOCK-----/,/-----END PGP PUBLIC KEY BLOCK-----/' src/net/tor_signing_keys.hpp > keys.asc
+          gpg --dearmor < keys.asc > keyring.gpg
+          ls -la keyring.gpg
+          tmp=$(cygpath "$LOCALAPPDATA")/Temp
+          ls "$tmp" | grep -i rootless || true
+          d=$(ls -d "$tmp"/rootless_tor_locator_bundled_test_* 2>/dev/null | head -1) || true
+          ls -laR "$d" || true
+          gpgv --keyring "$(pwd)/keyring.gpg" "$d/exe/tor/tor.exe.asc" "$d/exe/tor/tor.exe" || echo "gpgv exit code: $?"
+          gpgv --keyring "$(cygpath -w "$(pwd)/keyring.gpg")" "$(cygpath -w "$d/exe/tor/tor.exe.asc")" "$(cygpath -w "$d/exe/tor/tor.exe")" || echo "gpgv (win paths) exit code: $?"
+
   # The non-vcpkg fallback paths in CMakeLists.txt: pkg-config for
   # libsodium/liblzma, CMake's FindCURL against the system curl, and
   # FetchContent for FTXUI. Only liboqs comes from vcpkg (classic mode,
