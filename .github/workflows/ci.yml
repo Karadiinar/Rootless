@@ -1,0 +1,138 @@
+# CI for Rootless: build rootless_core + both frontends and run the full
+# ctest suite on all three target platforms. Every test is designed to run
+# without a real Tor or any network access (fake local control-port/SOCKS
+# servers, loopback sockets), so nothing here needs special network setup.
+#
+# Two dependency-resolution paths are exercised, matching CLAUDE.md's
+# "keep both paths working" dependency policy:
+#   - build-and-test (ubuntu/windows/macos): the documented vcpkg manifest
+#     path, the only realistic path on Windows.
+#   - linux-pkgconfig: system libsodium/liblzma/curl via pkg-config, FTXUI
+#     via the FetchContent fallback, and only liboqs (which has no
+#     pkg-config equivalent) from a classic-mode vcpkg install.
+#
+# Windows deliberately uses the x64-windows (dynamic) triplet: liboqs's
+# vcpkg port declares "supports": "!uwp & !(windows & static)". This is
+# also the first real-MSVC compile of the codebase's _WIN32 branches — the
+# earlier manual verification (see CLAUDE.md) used a one-off mingw-w64
+# cross-build under Wine that was never meant to be reused for CI.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # vcpkg binary caching backed by the GitHub Actions cache — the first run
+  # builds every port from source (slow, especially openssl-for-liboqs on
+  # Windows); later runs restore prebuilt binaries in seconds.
+  VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # Hand the runner's Actions-cache credentials to vcpkg so
+      # VCPKG_BINARY_SOURCES=x-gha above actually works.
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@v7
+        with:
+          script: |
+            for (const name of ['ACTIONS_CACHE_URL', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL']) {
+              if (process.env[name]) core.exportVariable(name, process.env[name]);
+            }
+
+      # All hosted runner images currently preinstall vcpkg and export
+      # VCPKG_INSTALLATION_ROOT; bootstrap our own copy if that ever changes.
+      - name: Ensure vcpkg is available
+        shell: bash
+        run: |
+          if [ -z "${VCPKG_INSTALLATION_ROOT:-}" ]; then
+            git clone --depth 1 https://github.com/microsoft/vcpkg "$HOME/vcpkg"
+            "$HOME/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+            echo "VCPKG_INSTALLATION_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
+          fi
+
+      # libsodium's vcpkg port builds via autotools on macOS.
+      - name: Install autotools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install autoconf automake libtool
+
+      # Put cl.exe in the environment so the Ninja generator picks up MSVC —
+      # keeps every platform single-config instead of juggling the VS
+      # multi-config generator's -C Debug plumbing.
+      - name: Set up MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT//\\//}/scripts/buildsystems/vcpkg.cmake"
+
+      - name: Build
+        run: cmake --build build
+
+      # Per-test timeout so a hung socket test fails the job in minutes,
+      # not at the 90-minute job timeout.
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 120
+
+  # The non-vcpkg fallback paths in CMakeLists.txt: pkg-config for
+  # libsodium/liblzma, CMake's FindCURL against the system curl, and
+  # FetchContent for FTXUI. Only liboqs comes from vcpkg (classic mode,
+  # fresh clone — the preinstalled vcpkg's install tree isn't guaranteed
+  # writable), found via CMAKE_PREFIX_PATH with no vcpkg toolchain file, so
+  # nothing else can silently resolve through vcpkg.
+  linux-pkgconfig:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@v7
+        with:
+          script: |
+            for (const name of ['ACTIONS_CACHE_URL', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_RESULTS_URL']) {
+              if (process.env[name]) core.exportVariable(name, process.env[name]);
+            }
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsodium-dev liblzma-dev libcurl4-openssl-dev pkg-config ninja-build
+
+      - name: Install liboqs via vcpkg (classic mode)
+        run: |
+          git clone --depth 1 https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          "$RUNNER_TEMP/vcpkg/vcpkg" install liboqs
+
+      - name: Configure
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/vcpkg/installed/x64-linux"
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --timeout 120

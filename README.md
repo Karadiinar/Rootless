@@ -1,5 +1,7 @@
 # Rootless
 
+[![CI](https://github.com/Karadiinar/Rootless/actions/workflows/ci.yml/badge.svg)](https://github.com/Karadiinar/Rootless/actions/workflows/ci.yml)
+
 A decentralized, anonymous, fully encrypted chat client. No accounts, no
 servers, no history. Messages exist only in the RAM of the machines that are
 part of a conversation — close the app and they are gone.

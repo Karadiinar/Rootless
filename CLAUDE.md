@@ -124,6 +124,17 @@ Run a single test binary directly (faster iteration than going through ctest):
 ./build/tests/double_ratchet_test
 ```
 
+CI (`.github/workflows/ci.yml`) runs on every push/PR to `master`: the
+vcpkg-manifest build + full ctest suite on `ubuntu-latest`, `windows-latest`
+(native MSVC — deliberately *not* the one-off mingw+Wine recipe used for
+the manual Windows verification described below), and `macos-latest`, plus
+a separate `linux-pkgconfig` job exercising the non-vcpkg fallback paths
+(system libsodium/liblzma/curl via pkg-config, FTXUI via FetchContent, only
+liboqs from a classic-mode vcpkg install found via `CMAKE_PREFIX_PATH`).
+Every test runs without real Tor or network access by design, so CI needs
+no special setup; the real-Tor manual verifications described throughout
+this file remain manual-only, unchanged.
+
 Run the REPL itself (see `src/main.cpp` — `/help` lists commands):
 
 ```sh
@@ -2323,10 +2334,11 @@ fetching Tor Project's official signed Tor over HTTPS, both real-GPG-
 verified before ever being trusted. What's genuinely still unbuilt, and
 was always out of scope for that pass:
 
-- **A real release/CI pipeline** that actually produces the bundled
+- **A real release pipeline** that actually produces the bundled
   `tor/` directory contents and hosts `core::TorProvisioner`'s fetch
-  target — this repo has zero CI/release tooling today (see the
-  still-open CI roadmap item). The fetch/verify step belongs in release
+  target — build/test CI now exists (`.github/workflows/ci.yml`, see
+  Commands above), but release tooling still doesn't: nothing packages,
+  signs, or publishes anything. The fetch/verify step belongs in release
   tooling, never at C++ build time; `CMakeLists.txt` and the existing
   vcpkg/pkg-config/`FetchContent` dependency resolution stay untouched by
   it (curl was added for the *runtime* fetch client, a separate concern).
