@@ -47,6 +47,16 @@ void write_file_atomic(const std::string& path, const std::vector<unsigned char>
             throw std::runtime_error("failed to write " + tmp_path);
         }
     }
+    // Owner-only permissions, set on the temp file so the final path never
+    // exists with anything looser (ofstream creates with the umask default,
+    // typically world-readable). The contents are ciphertext, but a vault
+    // file's whole point is defense in depth — same idiom as
+    // tor_lifecycle.cpp/tor_provisioner.cpp restricting their directories.
+    // Best-effort (error_code ignored): on Windows this maps to the
+    // read-only attribute model and may be a no-op, which is fine.
+    std::error_code perm_ec;
+    std::filesystem::permissions(tmp_path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::replace, perm_ec);
     std::error_code ec;
     std::filesystem::rename(tmp_path, path, ec);
     if (ec) {
@@ -146,7 +156,21 @@ OpenedVaultFile open_encrypted_file(const std::string& path, const crypto::Secur
     }
 
     unsigned long long ops_limit = reader.read_u64();
-    std::size_t mem_limit = static_cast<std::size_t>(reader.read_u64());
+    std::uint64_t mem_limit_raw = reader.read_u64();
+    // These two necessarily drive the Argon2id derivation *before* anything
+    // is authenticated (the derived key is what authenticates), so a
+    // tampered header could otherwise demand an enormous mem_limit and turn
+    // every unlock attempt into a multi-gigabyte allocation. Cap them at a
+    // generous multiple of the production MODERATE parameters — far above
+    // any value this project will ever legitimately write (a genuinely
+    // larger future default would come with a format_version bump anyway).
+    // Checked on the raw u64, before the size_t cast could truncate it.
+    constexpr unsigned long long kMaxPlausibleOpsLimit = 64;
+    constexpr std::uint64_t kMaxPlausibleMemLimit = 4ull * 1024 * 1024 * 1024; // 4 GiB
+    if (ops_limit > kMaxPlausibleOpsLimit || mem_limit_raw > kMaxPlausibleMemLimit) {
+        throw std::runtime_error("failed to unlock: wrong password or corrupted file");
+    }
+    std::size_t mem_limit = static_cast<std::size_t>(mem_limit_raw);
     std::array<unsigned char, crypto::kPasswordSaltBytes> salt = reader.read_array<crypto::kPasswordSaltBytes>();
     std::array<unsigned char, kNonceBytes> nonce = reader.read_array<kNonceBytes>();
     std::vector<unsigned char> ciphertext = reader.read_length_prefixed();

@@ -187,6 +187,18 @@ bool FileReceiver::accept_chunk(const FileChunkEnvelope& chunk) {
         throw std::runtime_error("out-of-order or duplicate chunk index in file transfer");
     }
 
+    // original_chunk_size is an attacker-controlled u32 read straight off the
+    // wire (see session.cpp's deserialize_envelope). crypto::decompress_chunk
+    // allocates and zero-fills exactly that many bytes *before* decoding, so
+    // an unbounded value (up to ~4 GiB) would let a hostile peer force a huge
+    // allocation from a tiny frame. No legitimate chunk ever decompresses to
+    // more than kFileChunkSize, so cap it here — same "hostile peer can't
+    // force unbounded work" discipline as frame.cpp's kMaxFrameSize and
+    // double_ratchet.cpp's kMaxSkipPerRatchetEvent.
+    if (chunk.original_chunk_size > kFileChunkSize) {
+        throw std::runtime_error("file chunk declares an implausibly large decompressed size");
+    }
+
     std::vector<unsigned char> decompressed =
         crypto::decompress_chunk(chunk.method, chunk.compressed_bytes, chunk.original_chunk_size);
 
