@@ -1,6 +1,10 @@
 #include "net/gpg_verify.hpp"
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -19,6 +23,16 @@
 // not exercising find_tor_binary() itself.
 
 namespace {
+
+// MSVC has no unistd.h/getpid; mingw's unistd.h shim hid this until the
+// first real-MSVC CI build.
+long current_pid() {
+#ifdef _WIN32
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
 
 bool run(const std::string& command) { return std::system(command.c_str()) == 0; }
 
@@ -54,7 +68,7 @@ int main() {
     }
 
     std::string scratch = std::filesystem::temp_directory_path().string() + "/rootless_gpg_verify_test_" +
-                          std::to_string(::getpid());
+                          std::to_string(current_pid());
     std::string gnupghome = scratch + "/gnupghome";
     std::filesystem::create_directories(gnupghome);
     std::filesystem::permissions(gnupghome, std::filesystem::perms::owner_all);

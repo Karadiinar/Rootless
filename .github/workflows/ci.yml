@@ -67,10 +67,15 @@ jobs:
             echo "VCPKG_INSTALLATION_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
           fi
 
-      # libsodium's vcpkg port builds via autotools on macOS.
+      # libsodium's vcpkg port builds via autotools and explicitly requires
+      # autoconf-archive; ninja included in case the image lacks it.
       - name: Install autotools (macOS)
         if: runner.os == 'macOS'
-        run: brew install autoconf automake libtool
+        run: brew install autoconf autoconf-archive automake libtool ninja
+
+      - name: Install autotools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y autoconf autoconf-archive automake libtool ninja-build
 
       # Put cl.exe in the environment so the Ninja generator picks up MSVC —
       # keeps every platform single-config instead of juggling the VS
@@ -123,7 +128,10 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/microsoft/vcpkg "$RUNNER_TEMP/vcpkg"
           "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
-          "$RUNNER_TEMP/vcpkg/vcpkg" install liboqs
+          # --classic: the working directory is the repo checkout, whose
+          # vcpkg.json would otherwise flip this into manifest mode and
+          # reject the package argument.
+          "$RUNNER_TEMP/vcpkg/vcpkg" install --classic liboqs
 
       - name: Configure
         run: |

@@ -1,7 +1,11 @@
 #include "net/gpg_verify.hpp"
 #include "net/tor_locator.hpp"
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -31,6 +35,16 @@
 // regardless of whether its .asc is genuine or garbage.
 
 namespace {
+
+// MSVC has no unistd.h/getpid; mingw's unistd.h shim hid this until the
+// first real-MSVC CI build.
+long current_pid() {
+#ifdef _WIN32
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
 
 void write_file(const std::string& path, const std::string& content) {
     std::ofstream file(path, std::ios::binary);
@@ -76,7 +90,7 @@ int main() {
     using namespace rootless::net;
 
     std::string scratch = std::filesystem::temp_directory_path().string() + "/rootless_tor_locator_bundled_test_" +
-                          std::to_string(::getpid());
+                          std::to_string(current_pid());
     std::string exe_dir = scratch + "/exe";
     std::string cache_dir = scratch + "/cache";
     std::filesystem::create_directories(exe_dir);

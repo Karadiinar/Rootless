@@ -1,6 +1,10 @@
 #include "net/tor_signing_keys.hpp"
 
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cassert>
 #include <cctype>
@@ -12,6 +16,16 @@
 #include <vector>
 
 namespace {
+
+// MSVC has no unistd.h/getpid; mingw's unistd.h shim hid this until the
+// first real-MSVC CI build.
+long current_pid() {
+#ifdef _WIN32
+    return static_cast<long>(_getpid());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
 
 bool run(const std::string& command) { return std::system(command.c_str()) == 0; }
 
@@ -87,7 +101,7 @@ int main() {
     // Alexander Faeroy's entry deliberately pins a subkey, not his
     // primary, so this must check all of them, not just the first).
     std::string scratch = std::filesystem::temp_directory_path().string() + "/rootless_tor_signing_keys_test_" +
-                          std::to_string(::getpid());
+                          std::to_string(current_pid());
     std::filesystem::create_directories(scratch);
 
     std::vector<unsigned char> combined_armored;
