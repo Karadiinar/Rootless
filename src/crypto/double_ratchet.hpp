@@ -8,9 +8,24 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <vector>
 
 namespace rootless::crypto {
+
+// Thrown by encrypt() when called before a sending chain exists — the
+// responder side of a fresh session, before it has received the
+// initiator's first message (see initialize_as_responder()'s doc comment
+// below). This is expected, recoverable protocol state, not corruption or
+// a broken connection: SessionManager (src/core/session_manager.cpp)
+// catches this type specifically so it can report a clear "can't send
+// yet" status instead of tearing down an otherwise-healthy session, which
+// is what happened before this type existed (any exception from encrypt()
+// looked identical to a real transport failure to that catch site).
+class NoSendingChainYetError : public std::runtime_error {
+public:
+    NoSendingChainYetError() : std::runtime_error("no sending chain established yet") {}
+};
 
 // Wire header for a ratchet-encrypted message: identifies which DH ratchet
 // key and which position in the symmetric chain a message key came from,

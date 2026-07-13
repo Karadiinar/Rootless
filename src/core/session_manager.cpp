@@ -169,6 +169,19 @@ void SessionManager::send_text(const std::string& text) {
         ++sent_to;
         try {
             entry.session->send_text(text);
+        } catch (const crypto::NoSendingChainYetError&) {
+            // Expected, recoverable protocol state — this peer accepted
+            // the connection (responder) and hasn't received the other
+            // side's first message yet, so it has no sending chain to
+            // encrypt with (see DoubleRatchet::initialize_as_responder()'s
+            // doc comment). Not a transport failure: leave the session
+            // alone and just tell the caller why nothing went out, rather
+            // than tearing down an otherwise-healthy connection over an
+            // ordinary "you spoke before your peer did" sequence — that
+            // used to happen here, silently, before this type existed.
+            notify_status("cannot send to " + fingerprint +
+                          " yet: you accepted this connection, so the Double Ratchet needs their first "
+                          "message before you can send one — wait for them to speak first");
         } catch (const std::exception&) {
             // Never reset entry.session here — there is exactly one
             // writer for that transition (this peer's own reader thread;
@@ -204,6 +217,17 @@ void SessionManager::send_file(const std::string& local_path, std::size_t chunk_
                 ++sent_to;
                 try {
                     it->second.session->send_file_metadata(meta);
+                } catch (const crypto::NoSendingChainYetError&) {
+                    // Same expected precondition as send_text() above: this
+                    // peer accepted the connection and hasn't received
+                    // anything from the other side yet, so it has no
+                    // sending chain. Leave the session alone — just skip
+                    // this peer for this transfer instead of destroying an
+                    // otherwise-healthy connection.
+                    notify_status("cannot send file to " + fingerprint +
+                                  " yet: you accepted this connection, so the Double Ratchet needs their "
+                                  "first message before you can send one — wait for them to speak first");
+                    have_peer = false;
                 } catch (const std::exception&) {
                     it->second.session->close();
                     have_peer = false;

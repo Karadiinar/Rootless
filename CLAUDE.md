@@ -1154,6 +1154,35 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   one entry on any exception) needed no changes — a timeout just becomes
   another send failure.
 
+  **Real bug, now fixed — read this before assuming `send_text()`'s/
+  `send_file()`'s per-peer `catch (const std::exception&)` is safe to treat
+  uniformly:** a responder (the peer who *accepted* a connection) has no
+  sending chain until it receives the initiator's first message — correct,
+  standard Double Ratchet behavior (`DoubleRatchet::initialize_as_responder()`
+  in `crypto/double_ratchet.cpp` deliberately seeds neither chain; only
+  `advance_dh_ratchet()`, triggered by receiving, gives it one). If that
+  responder tried to speak before receiving anything, `encrypt()` correctly
+  threw — but `send_text()`'s catch-all treated *any* exception from
+  `Session::send_text()` as a dead connection and force-closed the socket,
+  so an entirely ordinary sequence (the host of a room says something
+  before their guest does) silently destroyed the whole session with no
+  explanation to the user, just a bare "disconnected from ..." moments
+  later. Found by hand running two real `rootless` REPL processes over
+  loopback — not caught by the automated suite, since every existing test
+  has the *initiator* speak first (see `session_manager_test.cpp`'s 3-peer
+  mesh, where `alice` — who calls `connect_locally()` on both others — is
+  the one who calls `send_text()`), which never exercises this path. The
+  fix: `crypto::NoSendingChainYetError` (`crypto/double_ratchet.hpp`) is a
+  distinct exception type `encrypt()` throws for exactly this precondition;
+  `send_text()` and `send_file()`'s metadata-send both catch it separately
+  from the generic case, reporting a clear status message via
+  `notify_status()` instead of closing the socket — the session survives,
+  and either side can send normally the moment the initiator's first
+  message arrives. `send_file()`'s per-chunk catch was deliberately left
+  as the generic close-on-any-exception case: once the metadata send
+  succeeds, a sending chain is guaranteed to exist for every chunk after
+  it, so that site can't actually hit this error.
+
   **Known simplification, deliberately not escalated further:** this
   bounds `session_mutex_`'s worst-case hold time to `N × kSendTimeoutMs`
   (every peer stalled at once) rather than eliminating lock-holding across

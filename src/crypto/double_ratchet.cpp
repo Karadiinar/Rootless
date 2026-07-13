@@ -227,7 +227,7 @@ void DoubleRatchet::advance_dh_ratchet(const std::array<unsigned char, 32>& remo
 EncryptedMessage DoubleRatchet::encrypt(const SecureBuffer& plaintext,
                                         const std::vector<unsigned char>& associated_data) {
     if (!chain_key_send_) {
-        throw std::runtime_error("no sending chain established yet");
+        throw NoSendingChainYetError();
     }
 
     auto [next_ck, mk] = kdf_chain_step(*chain_key_send_);
