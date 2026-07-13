@@ -2528,7 +2528,7 @@ stock Android) changes the calculus in a few concrete ways:
   monetization outright (nobody can and stay OSI/F-Droid-eligible) — it
   specifically prevents silent for-profit enclosure of the codebase.
 
-## Future: GUI frontend (concept, not implemented)
+## Future: GUI frontend (concept, not implemented; toolkit chosen: Slint)
 
 A lightweight GUI for people who'd rather not use a terminal at all — the
 TUI (`src/tui/`, implemented, see Architecture above) already covers
@@ -2537,6 +2537,11 @@ here: `rootless_core` is a separate static library specifically so this
 is just another executable target linking it, same as `rootless` and
 `rootless_tui` do today — no changes to `crypto/`, `net/`, or `core/`
 needed.
+
+**This is the "desktop app for common folk" (T1) piece of the post-MVP
+roadmap** (the second-iteration roadmap lives in the assistant's project
+memory, kept there deliberately, not as a repo file). No GUI code exists
+yet; what *is* decided is the toolkit — see the GUI bullet below.
 
 **The same RAM-only rule already stated for the TUI applies here
 unchanged** — restated because a UI is exactly where it's most tempting
@@ -2549,20 +2554,60 @@ state, message content or history, peer fingerprints/safety numbers, and
 room membership (the current connected-peers list from `SessionManager`).
 No "recent contacts," no chat history, no membership list.
 
-- **GUI.** The brief is "lightweight" and "more approachable for
-  non-technical users" without compromising anything — those two pull in
-  different directions from most toolkits' defaults, so the choice matters.
-  Candidates, with honest tradeoffs: Dear ImGui plus a minimal backend
-  (SDL2/GLFW + OpenGL) is small (a few MB, no heavy runtime), MIT-licensed,
-  and genuinely cross-platform, but has a distinct "developer tool" look
-  out of the box that would need deliberate styling to read as a consumer
-  chat app rather than a debug panel; Qt is far more polished and
-  batteries-included by default but is a substantially heavier dependency
-  with LGPL/commercial licensing terms worth checking before adopting;
-  GTK/FLTK sit lighter than Qt but have a weaker native feel on Windows/
-  macOS. Not a decision to resolve now — just don't default to Qt purely
-  because it's the familiar choice without weighing the weight/licensing
-  cost against what "lightweight" was asking for.
+- **GUI toolkit — DECIDED: Slint** (evaluated and locked in 2026-07-14).
+  The brief is "modern but lightweight, minimal dependencies, carrying the
+  TUI's 'runs on anything' spirit forward" — those pull against each other
+  in most toolkits, which is why the choice was evaluated rather than
+  defaulted. **Slint** was chosen because it's the one option that satisfies
+  all of them at once:
+  - **First-class C++ API.** Slint's core is Rust, but it's consumed through
+    a real C++ API — a *build-time* dependency, **not** a runtime FFI seam
+    (which is exactly why Rust-native `egui` was rejected: it would put a
+    foreign-function boundary between the UI and the C++ core, defeating the
+    "a frontend just links `rootless_core`" design). The core stays
+    untouched, same as for the REPL and TUI.
+  - **Modern + lightweight + minimal deps.** Declarative, themeable, modern
+    look out of the box (unlike Dear ImGui's "developer tool" default), and
+    far lighter than Qt — which was rejected for its weight and LGPL/
+    commercial licensing friction.
+  - **Event-driven (retained mode).** Only redraws on change — right for an
+    always-open chat window's idle power, unlike immediate-mode toolkits
+    (Dear ImGui) that redraw continuously.
+  - **License-compatible.** Usable under **GPLv3**, which is compatible with
+    this project's **AGPL-3.0-or-later** (the combined work stays AGPL); free
+    and with no attribution requirement on that path. (Slint's separate
+    royalty-free license would require showing a Slint attribution; the
+    GPLv3 path is cleaner for an already-copyleft project. When the GUI is
+    actually built, Slint gets its own Dependency-policy entry then — it is
+    **not** a current dependency, no CMake wiring exists yet.)
+  - **Reach.** Fully supports the T1 desktop targets (Windows 10/11,
+    macOS 12–15 Intel+arm64, Linux Wayland/X11) and *also* Android/iOS,
+    WebAssembly, and embedded, plus a software renderer for no-GPU systems —
+    so it can potentially stay a single toolkit across desktop **and** the
+    T2 mobile tier rather than forcing a per-platform split.
+
+  **Fallback posture, consistent with the "runs on anything" philosophy:**
+  Dear ImGui (pure C++, zero external deps, renderer-agnostic, runs on truly
+  anything incl. WASM/exotic systems) is kept as the **outlier escape hatch**
+  — used only if some specific target ever appears that Slint can't build
+  for (Slint needs Rust-toolchain support for the target). It is not needed
+  for any *planned* desktop target. And the existing **TUI already covers
+  the truly minimal/headless/exotic tail**, so the GUI doesn't have to chase
+  the absolute long tail itself. On **Android (T2)** specifically, the plan
+  remains a native Kotlin/JNI frontend on `rootless_core` (see the Android
+  port section above), which is the better native approach there regardless
+  of the desktop toolkit — so mobile is a separate frontend decision, only
+  loosely coupled to this one.
+
+  **Still open (a build spike answers it, not more research):** Slint's
+  real-world shipped binary size and how its declarative `.slint` DSL feels
+  in practice. The recommended de-risking step is a one-day spike building
+  the same small screen (the existing identity-setup + a message list + an
+  input box, driven by the real `SessionManager`) in Slint, measuring binary
+  size and idle CPU/GPU.
+
+  The RAM-only rule stated above applies to the Slint frontend unchanged —
+  the toolkit choice changes nothing about what may and may not persist.
 
 ## Dependency policy
 
