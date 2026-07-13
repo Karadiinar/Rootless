@@ -4,8 +4,10 @@
 #include <sodium.h>
 
 #include <cassert>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 
 namespace {
