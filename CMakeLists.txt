@@ -40,6 +40,23 @@ else()
     set(LZMA_TARGET PkgConfig::LZMA)
 endif()
 
+# libcurl, for core::TorProvisioner's opt-in fetch of a Tor binary when
+# nothing else is available (see net/http_fetch.hpp) — reuses this
+# project's existing dual vcpkg/pkg-config lookup shape. Not held to the
+# same bar as libsodium/liboqs/liblzma in the Dependency policy section of
+# CLAUDE.md: it only ever moves bytes over HTTPS, the actual trust decision
+# is the separate GPG check in net/tor_provenance.hpp, not TLS. Disables
+# curl's "non-http" default feature (ftp/ldap/etc.) — only HTTPS is ever
+# used here.
+find_package(CURL QUIET)
+if(CURL_FOUND)
+    set(CURL_TARGET CURL::libcurl)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(CURLPC REQUIRED IMPORTED_TARGET libcurl)
+    set(CURL_TARGET PkgConfig::CURLPC)
+endif()
+
 # FTXUI for the TUI frontend (src/tui/) — cross-platform terminal UI,
 # deliberately not ncurses (POSIX-only, would need a PDCurses-style shim on
 # Windows). Unlike libsodium/liboqs/liblzma above, FTXUI has no pkg-config
@@ -76,10 +93,15 @@ add_library(rootless_core
     src/net/process.cpp
     src/net/tor_locator.cpp
     src/net/frame.cpp
+    src/net/self_path.cpp
+    src/net/gpg_verify.cpp
+    src/net/tor_provenance.cpp
+    src/net/http_fetch.cpp
     src/core/session.cpp
     src/core/session_manager.cpp
     src/core/file_transfer.cpp
     src/core/tor_lifecycle.cpp
+    src/core/tor_provisioner.cpp
     src/core/encrypted_local_store.cpp
     src/core/identity_store.cpp
     src/core/contact_card.cpp
@@ -88,7 +110,7 @@ add_library(rootless_core
     src/core/password_input.cpp
 )
 target_include_directories(rootless_core PUBLIC src)
-target_link_libraries(rootless_core PUBLIC ${SODIUM_TARGET} OQS::oqs ${LZMA_TARGET} Threads::Threads)
+target_link_libraries(rootless_core PUBLIC ${SODIUM_TARGET} OQS::oqs ${LZMA_TARGET} ${CURL_TARGET} Threads::Threads)
 
 if(WIN32)
     target_link_libraries(rootless_core PUBLIC ws2_32)

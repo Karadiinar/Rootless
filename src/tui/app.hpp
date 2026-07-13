@@ -95,6 +95,18 @@ public:
     // App itself free of any dependency on core::TorLifecycle.
     void set_tor_launch_callback(std::function<void()> callback);
 
+    // Fired on `/tor fetch agree` — main.cpp owns the actual
+    // core::TorProvisioner and the background thread that calls
+    // fetch_and_install() on it (a real network fetch that must not block
+    // the UI thread), same indirection shape as set_tor_launch_callback()
+    // above. App itself has no core::TorProvisioner reference, same as it
+    // has no core::TorLifecycle reference. The metadata-leak warning text
+    // and the "agree" confirmation gate both live in submit_line() itself
+    // (this is only fired once that gate has already been passed) — same
+    // "typed confirmation command, not a UI keybinding" shape already used
+    // for /enablecontacts.
+    void set_tor_fetch_callback(std::function<void()> callback);
+
     // Fired on `/sendfile <path>` with the parsed path. main.cpp owns the
     // background thread that actually calls SessionManager::send_file()
     // on it — a (potentially large, multi-chunk) blocking network
@@ -163,6 +175,7 @@ private:
     // fired on 'T' — see set_tor_status()/set_tor_launch_callback() above.
     std::string tor_status_text_ = "Tor: not detected — press T to launch";
     std::function<void()> tor_launch_callback_;
+    std::function<void()> tor_fetch_callback_;
 
     // Fired from submit_line()'s /sendfile branch — see
     // set_file_send_callback() above.

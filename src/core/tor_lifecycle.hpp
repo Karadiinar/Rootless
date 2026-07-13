@@ -6,11 +6,29 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace rootless::core {
 
 enum class TorAvailability { Unavailable, AlreadyRunning, Launched };
+
+// Thrown by ensure_running() specifically when no running Tor was found AND
+// no tor binary could be located anywhere net::find_tor_binary() looks
+// (bundled/cached-provisioned, well-known install paths, PATH) — a distinct
+// type (rather than a bare std::runtime_error) so a frontend can catch this
+// one case specifically and offer core::TorProvisioner's opt-in fetch
+// fallback, without having to string-match an exception message. Deriving
+// from std::runtime_error means every existing `catch (const
+// std::exception&)` keeps working unmodified — purely additive, same
+// precedent as crypto::NoSendingChainYetError/core::VaultFileNotFound.
+class NoTorBinaryFoundError : public std::runtime_error {
+public:
+    NoTorBinaryFoundError()
+        : std::runtime_error("no running Tor found, and no tor binary could be located on this system "
+                             "(checked common install paths and PATH) — install Tor, or run "
+                             "'/tor fetch' to download Tor Project's official signed Tor") {}
+};
 
 // Brings a usable Tor control port up, so a first-time user isn't required
 // to have started Tor themselves before anything in Rootless can use the
@@ -38,9 +56,12 @@ public:
     // locates and launches a tor binary (net::find_tor_binary()), waits
     // for its control port to come up, authenticates, and polls
     // bootstrap_status() to completion — reporting progress via
-    // set_status_callback() throughout. Throws std::runtime_error if no
-    // control port ever becomes reachable and no tor binary was found, or
-    // if bootstrap doesn't finish within bootstrap_timeout_ms.
+    // set_status_callback() throughout. Throws NoTorBinaryFoundError
+    // specifically if no tor binary could be located at all (a frontend
+    // can catch this to offer core::TorProvisioner's fetch fallback);
+    // throws a plain std::runtime_error for every other failure (control
+    // port never became reachable after launching, or bootstrap didn't
+    // finish within bootstrap_timeout_ms).
     void ensure_running(std::uint16_t control_port = 9051, std::uint16_t socks_port = 9050,
                        std::uint32_t bootstrap_timeout_ms = 60000);
 

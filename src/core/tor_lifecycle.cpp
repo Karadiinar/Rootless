@@ -88,10 +88,10 @@ void TorLifecycle::ensure_running(std::uint16_t control_port, std::uint16_t sock
     } catch (const std::exception&) {
         control_connection_.reset();
 
-        std::optional<std::string> binary_path = net::find_tor_binary();
+        std::optional<std::string> binary_path =
+            net::find_tor_binary([this](const std::string& msg) { notify_status(msg); });
         if (!binary_path.has_value()) {
-            throw std::runtime_error("no running Tor found, and no tor binary could be located on this system "
-                                     "(checked common install paths and PATH) — install Tor and try again");
+            throw NoTorBinaryFoundError();
         }
 
         notify_status("launching tor (" + *binary_path + ")...");

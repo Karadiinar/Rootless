@@ -102,6 +102,8 @@ void App::set_tor_status(std::string text) { tor_status_text_ = std::move(text);
 
 void App::set_tor_launch_callback(std::function<void()> callback) { tor_launch_callback_ = std::move(callback); }
 
+void App::set_tor_fetch_callback(std::function<void()> callback) { tor_fetch_callback_ = std::move(callback); }
+
 void App::set_file_send_callback(std::function<void(const std::string&)> callback) {
     file_send_callback_ = std::move(callback);
 }
@@ -139,6 +141,9 @@ void App::push_help() {
     push_log(LogKind::Status, "  /mycard                         print your contact card (needs /listen first)");
     push_log(LogKind::Status, "  /addcontact <card> <nick> [--overwrite]  save a friend's contact card");
     push_log(LogKind::Status, "  /enablecontacts [agree]         enable local encrypted contacts storage");
+    push_log(LogKind::Status,
+             "  /tor fetch [agree]              download Tor Project's official signed Tor (T on the main menu "
+             "launches/detects it)");
     push_log(LogKind::Status, "  /contacts                       list saved contacts");
     push_log(LogKind::Status, "  /help                           show this message");
     push_log(LogKind::Status, "  /quit                           exit");
@@ -319,6 +324,27 @@ void App::submit_line(const std::string& line) {
                 push_log(LogKind::Status, "saving contacts stores an encrypted local address book on this device, "
                                           "protected only by your password.");
                 push_log(LogKind::Status, "run /enablecontacts agree to confirm");
+            }
+        } else if (command == "/tor") {
+            std::string sub;
+            std::string fetch_arg;
+            iss >> sub >> fetch_arg;
+            if (sub != "fetch") {
+                push_log(LogKind::Status, "usage: /tor fetch [agree] — Tor detection/launch itself is the 'T' "
+                                          "shortcut on the main menu, not a slash command");
+            } else if (fetch_arg != "agree") {
+                push_log(LogKind::Status, "No usable Tor was found on this system. Rootless can download Tor "
+                                          "Project's official, GPG-signed Tor binary directly — but this download "
+                                          "happens over an ordinary, non-Tor internet connection, since there's no "
+                                          "Tor yet to route it through.");
+                push_log(LogKind::Status, "Anyone observing your network at this moment (your ISP, a local "
+                                          "network operator, etc.) will be able to tell that this device just "
+                                          "downloaded Tor. If avoiding that matters to you, install Tor yourself "
+                                          "through a channel you already trust instead (your OS package manager, "
+                                          "Tor Browser, ...).");
+                push_log(LogKind::Status, "type '/tor fetch agree' to proceed anyway.");
+            } else if (tor_fetch_callback_) {
+                tor_fetch_callback_();
             }
         } else if (command == "/addcontact") {
             std::string card_text;

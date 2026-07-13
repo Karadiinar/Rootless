@@ -1,5 +1,8 @@
 #include "net/tor_locator.hpp"
 
+#include "net/self_path.hpp"
+#include "net/tor_provenance.hpp"
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -176,7 +179,69 @@ bool looks_like_real_tor(const std::string& version_output) {
     return version_output.rfind(kExpectedPrefix, 0) == 0;
 }
 
-std::optional<std::string> find_tor_binary() {
+std::string tor_provisioning_cache_dir() {
+#ifdef _WIN32
+    const char* local = std::getenv("LOCALAPPDATA");
+    return std::string(local != nullptr ? local : ".") + "\\Rootless\\tor-bin";
+#elif defined(__APPLE__)
+    const char* home = std::getenv("HOME");
+    return std::string(home != nullptr ? home : ".") + "/Library/Caches/Rootless/tor-bin";
+#else
+    const char* xdg_cache = std::getenv("XDG_CACHE_HOME");
+    if (xdg_cache != nullptr && xdg_cache[0] != '\0') {
+        return std::string(xdg_cache) + "/rootless/tor-bin";
+    }
+    const char* home = std::getenv("HOME");
+    return std::string(home != nullptr ? home : ".") + "/.cache/rootless/tor-bin";
+#endif
+}
+
+std::optional<std::string> find_provisioned_tor_binary(std::function<void(const std::string&)> diagnostic_callback,
+                                                        std::optional<std::string> exe_dir_override,
+                                                        std::optional<std::string> cache_dir_override) {
+    std::vector<std::string> candidate_dirs;
+
+    std::string exe_dir = exe_dir_override.has_value() ? *exe_dir_override : current_executable_directory().value_or("");
+    if (!exe_dir.empty()) {
+        candidate_dirs.push_back(exe_dir + kDirSeparator + "tor");
+    }
+
+    std::string cache_dir = cache_dir_override.has_value() ? *cache_dir_override : tor_provisioning_cache_dir();
+    candidate_dirs.push_back(cache_dir);
+
+    for (const std::string& dir : candidate_dirs) {
+        std::string candidate = dir + kDirSeparator + kBinaryName;
+        std::string signature_path = candidate + ".asc";
+
+        if (!is_regular_executable_file(candidate)) {
+            continue; // nothing provisioned here at all — not worth a diagnostic
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(signature_path, ec) || ec) {
+            continue; // binary present but no signature alongside it — same as above
+        }
+
+        GpgVerificationStatus status = verify_tor_release_signature(candidate, signature_path);
+        if (status == GpgVerificationStatus::Valid) {
+            return candidate;
+        }
+        if (status == GpgVerificationStatus::InvalidSignature && diagnostic_callback) {
+            diagnostic_callback("provisioned Tor candidate at " + candidate +
+                                " failed signature verification — this may indicate tampering; ignoring it");
+        }
+        // ToolNotFound/IoError: cannot verify, so cannot trust — silently
+        // fall through to the next candidate (or the caller's own
+        // well-known-paths/PATH search) exactly as if nothing were here.
+    }
+
+    return std::nullopt;
+}
+
+std::optional<std::string> find_tor_binary(std::function<void(const std::string&)> diagnostic_callback) {
+    if (auto provisioned = find_provisioned_tor_binary(diagnostic_callback)) {
+        return provisioned;
+    }
+
     for (const std::string& candidate : well_known_paths()) {
         if (is_regular_executable_file(candidate)) {
             auto version_output = capture_version_output(candidate);

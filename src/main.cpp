@@ -4,6 +4,7 @@
 #include "core/password_input.hpp"
 #include "core/session_manager.hpp"
 #include "core/tor_lifecycle.hpp"
+#include "core/tor_provisioner.hpp"
 
 #include <sodium.h>
 
@@ -53,7 +54,8 @@ void print_help() {
                "  /mycard                    print your contact card (needs /listen first)\n"
                "  /addcontact <card> <nick>  save a friend's contact card under a local nickname\n"
                "  /contacts                  list saved contacts\n"
-               "  /tor [status|start]        detect a running Tor, or locate+launch one if none is found\n"
+               "  /tor [status|start|fetch]  detect a running Tor, locate+launch one, or fetch Tor Project's\n"
+               "                             official signed Tor if none is installed\n"
                "  /help                      show this message\n"
                "  /quit                      exit\n"
                "  <anything else>           sent to every currently connected peer");
@@ -419,10 +421,44 @@ int main() {
                         // launch/bootstrap — consistent with every other
                         // command here (/connect, /listen) already blocking
                         // it for their own network operation.
-                        tor_lifecycle.ensure_running();
-                        print_line("* tor is ready");
+                        try {
+                            tor_lifecycle.ensure_running();
+                            print_line("* tor is ready");
+                        } catch (const rootless::core::NoTorBinaryFoundError&) {
+                            print_line("* no Tor installation found. run /tor fetch to see options for "
+                                      "downloading Tor Project's official signed Tor.");
+                        }
+                    } else if (sub == "fetch") {
+                        std::string fetch_arg;
+                        iss >> fetch_arg;
+                        if (fetch_arg != "agree") {
+                            print_line(
+                                "* No usable Tor was found on this system. Rootless can download Tor\n"
+                                "* Project's official, GPG-signed Tor binary directly — but this\n"
+                                "* download happens over an ordinary, non-Tor internet connection,\n"
+                                "* since there's no Tor yet to route it through. Anyone observing your\n"
+                                "* network at this moment (your ISP, a local network operator, etc.)\n"
+                                "* will be able to tell that this device just downloaded Tor. If\n"
+                                "* avoiding that matters to you, install Tor yourself through a\n"
+                                "* channel you already trust instead (your OS package manager, Tor\n"
+                                "* Browser, ...).\n"
+                                "* type '/tor fetch agree' to proceed anyway.");
+                        } else {
+                            rootless::core::TorProvisioner provisioner;
+                            provisioner.set_status_callback([](const std::string& text) { print_line("* " + text); });
+                            // Blocks this thread for the duration of the
+                            // fetch+verify — consistent with every other
+                            // network operation this REPL already does
+                            // synchronously (/connect, /listen, /tor start).
+                            rootless::core::ProvisioningOutcome outcome = provisioner.fetch_and_install(true);
+                            if (outcome == rootless::core::ProvisioningOutcome::Installed) {
+                                print_line("* tor downloaded and verified. run /tor start to use it.");
+                            } else {
+                                print_line("* could not install tor (see messages above).");
+                            }
+                        }
                     } else {
-                        print_line("* usage: /tor [status|start]");
+                        print_line("* usage: /tor [status|start|fetch]");
                     }
                 } else {
                     print_line("* unknown command: " + command + " (try /help)");

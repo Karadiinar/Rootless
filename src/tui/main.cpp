@@ -4,6 +4,7 @@
 #include "core/identity.hpp"
 #include "core/session_manager.hpp"
 #include "core/tor_lifecycle.hpp"
+#include "core/tor_provisioner.hpp"
 
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/screen_interactive.hpp>
@@ -122,12 +123,49 @@ int main() {
         tor_thread = std::thread([&] {
             try {
                 tor_lifecycle.ensure_running();
+            } catch (const rootless::core::NoTorBinaryFoundError&) {
+                screen.Post([&app] { app.set_tor_status("Tor: no installation found — run /tor fetch to download it"); });
+                screen.PostEvent(ftxui::Event::Custom);
             } catch (const std::exception& e) {
                 std::string message = e.what();
                 screen.Post([&app, message] { app.set_tor_status("Tor: error — " + message); });
                 screen.PostEvent(ftxui::Event::Custom);
             }
             tor_launch_in_progress = false;
+        });
+    });
+
+    // core::TorProvisioner is a peer of TorLifecycle, not a method on it
+    // (see tor_provisioner.hpp) — same "App owns no core::TorProvisioner
+    // reference, only a callback indirection" shape as tor_thread above.
+    // Backgrounded on its own tracked (never detached) thread for the same
+    // reason: a real fetch+verify can take many seconds, and blocking the
+    // UI thread that long would freeze rendering/input.
+    rootless::core::TorProvisioner tor_provisioner;
+    tor_provisioner.set_status_callback([&screen, &app](const std::string& text) {
+        screen.Post([&app, text] { app.push_log(rootless::tui::LogKind::Status, text); });
+        screen.PostEvent(ftxui::Event::Custom);
+    });
+    std::thread tor_fetch_thread;
+    std::atomic<bool> tor_fetch_in_progress{false};
+    app.set_tor_fetch_callback([&] {
+        if (tor_fetch_in_progress.exchange(true)) {
+            return; // a fetch is already in flight; ignore a second trigger
+        }
+        if (tor_fetch_thread.joinable()) {
+            tor_fetch_thread.join();
+        }
+        tor_fetch_thread = std::thread([&] {
+            rootless::core::ProvisioningOutcome outcome = tor_provisioner.fetch_and_install(true);
+            std::string message = outcome == rootless::core::ProvisioningOutcome::Installed
+                                      ? "tor downloaded and verified — run /tor start to use it"
+                                      : "could not install tor (see messages above)";
+            rootless::tui::LogKind kind = outcome == rootless::core::ProvisioningOutcome::Installed
+                                              ? rootless::tui::LogKind::Status
+                                              : rootless::tui::LogKind::Error;
+            screen.Post([&app, message, kind] { app.push_log(kind, message); });
+            screen.PostEvent(ftxui::Event::Custom);
+            tor_fetch_in_progress = false;
         });
     });
 
@@ -161,6 +199,9 @@ int main() {
 
     if (tor_thread.joinable()) {
         tor_thread.join();
+    }
+    if (tor_fetch_thread.joinable()) {
+        tor_fetch_thread.join();
     }
     for (std::thread& file_send_thread : file_send_threads) {
         if (file_send_thread.joinable()) {

@@ -5,6 +5,13 @@
     "libsodium",
     "liboqs",
     "liblzma",
-    "ftxui"
+    "ftxui",
+    {
+      "name": "curl",
+      "default-features": false,
+      "features": [
+        "ssl"
+      ]
+    }
   ]
 }

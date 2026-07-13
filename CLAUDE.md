@@ -73,6 +73,15 @@ networking code. Core commitments that every design decision must preserve:
   than becoming the default. Message content/history and all ratchet/
   session state remain **completely unaffected** by any of this — still
   absolutely RAM-only, no exception, ever.
+  **Third, separate, deliberate exception: a fetched Tor binary**
+  (`core/tor_provisioner.hpp`, see `src/core/`'s "Auto-provisioned Tor"
+  entry for the full reasoning). Unlike the two exceptions above, this one
+  is neither about content meant for disk nor about a durable secret — its
+  RAM-only tension is entirely about the one-time *network act* of
+  fetching it, which is why consent gates that act specifically (every
+  single `/tor fetch agree`) while the resulting verified binary is
+  cached across runs on purpose: re-fetching every run would mean *more*
+  metadata-leaking downloads, not fewer.
 - **Cross-platform** — Windows, macOS, and Linux from one C++ codebase.
 - **Deliberately over-engineered crypto** — latency is a non-issue for text
   and tiny images, so the crypto layer is intentionally maximalist (hybrid
@@ -1431,6 +1440,156 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   `--ignore-missing-torrc`-only launch; it silently reads whatever the
   system's default torrc happens to contain.
 
+- **Auto-provisioned Tor (implemented) — bundled binary + opt-in fetch
+  fallback.** `TorLifecycle::ensure_running()` above still needs a `tor`
+  binary somewhere `net::find_tor_binary()` can find; this closes the "user
+  has no Tor installed anywhere" gap without requiring one, in two ways:
+
+  1. **Bundled**: a release-shipped `tor/tor[.exe]` directory next to the
+     Rootless executable (populated by a future release pipeline — not
+     built yet, see below).
+  2. **Fetch, opt-in only**: `core::TorProvisioner::fetch_and_install()`
+     downloads Tor Project's official Tor binary over HTTPS if nothing
+     else worked, but **only** with a fresh, explicit `user_confirmed=true`
+     for that specific call — it throws `std::logic_error` immediately
+     otherwise, before touching the network. This gate exists because the
+     download itself happens over an ordinary, non-Tor connection (there's
+     no Tor yet to route it through), which reveals to a network observer
+     that this device is about to run Tor — a real tension with this
+     project's own anti-surveillance premise, not a hypothetical one.
+     `TorProvisioner` and `TorLifecycle` never reference each other; a
+     frontend catches the new `core::NoTorBinaryFoundError` (thrown by
+     `ensure_running()` specifically when no Tor was found anywhere,
+     distinct from a bare `std::runtime_error` so this one case can be
+     caught without string-matching), gets consent, calls
+     `fetch_and_install(true)`, then re-calls `ensure_running()` itself.
+
+  Both candidates require **real GPG signature verification**, not just
+  `looks_like_real_tor()`'s bare `--version` string check (system-found
+  candidates are untouched and keep that lighter trust level — see
+  `net/tor_locator.cpp` above). New files:
+  - `net/self_path.{hpp,cpp}` — `current_executable_path()`/
+    `current_executable_directory()`, resolving this process's own path
+    (`/proc/self/exe` on Linux, `_NSGetExecutablePath()` + `realpath()` on
+    macOS, `GetModuleFileNameW` + UTF-8 conversion on Windows — the wide
+    API specifically, unlike this codebase's usual `...A` convention
+    elsewhere, since an install path can contain a non-ASCII username).
+    Didn't exist anywhere in this codebase before this feature.
+  - `net/gpg_verify.{hpp,cpp}` — `find_gpgv_binary()`/
+    `verify_detached_signature()`, shelling out to a located `gpgv`
+    (never full `gpg`: no agent/pinentry/trustdb ceremony, deterministic
+    exit code) rather than linking a PGP library — mirrors this project's
+    existing "Tor is a subprocess, never linked" Dependency-policy
+    precedent applied to its verifier. Known, accepted gap: `gpgv` is
+    essentially never present by default on Windows; both call sites fail
+    closed (`GpgVerificationStatus::ToolNotFound`) in that case rather
+    than skipping verification.
+  - `net/tor_signing_keys.hpp` — `kPinnedTorSigningKeys`/
+    `kPinnedTorKeyringBytes`, the actual TOFU/cross-publication-pinned
+    trust anchor, a direct application of "Future: self-distribution and
+    trust bootstrapping" below to Tor's own release keys instead of
+    Rootless's. **Currently placeholder data —
+    `kUsingPlaceholderSigningKeys` is `true`.** An automated web
+    search performed while authoring this feature returned a "Tor
+    signing key fingerprint" that was the wrong length for a real
+    OpenPGP v4 fingerprint (41 hex chars instead of 40) — exactly the
+    class of silent corruption a security-critical trust anchor must
+    never absorb from an LLM-summarized source, so real keys were
+    deliberately left unpopulated rather than risk shipping a plausible-
+    looking wrong one. `net::verify_tor_release_signature()` (below)
+    unconditionally returns `ToolNotFound` while this flag is `true` — a
+    deliberate fail-closed consequence, not a bug: **do not flip it until
+    a human has cross-checked real fingerprints against Tor Project's own
+    published signing-keys page and dearmored them into
+    `kPinnedTorKeyringBytes` by hand.**
+  - `net/tor_provenance.{hpp,cpp}` — `verify_tor_release_signature()`,
+    the Tor-specific policy layer: writes `kPinnedTorKeyringBytes` to a
+    short-lived scratch temp file (same one-shot-temp-file precedent as
+    `tor_locator.cpp`'s `capture_version_output()`), calls
+    `gpg_verify.hpp`, deletes the scratch file before returning.
+  - `net/http_fetch.{hpp,cpp}` — `http_fetch()`, a minimal blocking
+    HTTPS-only GET-to-file backed by **libcurl** (a genuinely new
+    dependency — see Dependency policy below). TLS verification is always
+    on; both the initial request and any redirect are restricted to
+    HTTPS via `CURLOPT_PROTOCOLS_STR`/`CURLOPT_REDIR_PROTOCOLS_STR` — a
+    redirect to plain `http://` is refused outright, never silently
+    downgraded. This is defense in depth underneath the GPG check above,
+    never a substitute for it.
+  - `net/tor_locator.{hpp,cpp}` (extended) — `tor_provisioning_cache_dir()`
+    (a new *cache*-semantics platform directory, `.../tor-bin`, distinct
+    from `tor_lifecycle.cpp`'s Tor *data* cache dir) and
+    `find_provisioned_tor_binary()`, checking `<exe_dir>/tor/tor[.exe]`
+    then `<cache_dir>/tor[.exe]` — each candidate accepted only if a
+    co-located `<candidate>.asc` exists **and** verification returns
+    `Valid`. `find_tor_binary()` prepends this lookup, unchanged
+    otherwise; a present-but-failed-verification candidate fires a loud
+    diagnostic callback ("this may indicate tampering"), distinct from
+    the silent "nothing here" case. No on-disk "already verified" marker
+    — every lookup re-verifies from scratch.
+  - `core/tor_provisioner.{hpp,cpp}` — `TorProvisioner`, described above.
+    Fetches the binary + its `.asc` to a scratch location, verifies,
+    and — only on `Valid` — atomically moves both into
+    `tor_provisioning_cache_dir()` (POSIX permissions restricted, same as
+    `tor_lifecycle.cpp`'s data dir); any other outcome deletes the
+    scratch files and installs nothing. **Note on scope**: the fetch URL
+    is expected to serve an already-extracted binary + signature, not a
+    `.tar.gz`/`.zip` archive — this class deliberately doesn't implement
+    archive extraction, to stay within this feature's client-side-only
+    scope (see below). `kFetchBaseUrl` is itself still a placeholder
+    invalid host, so every fetch attempt fails closed with
+    `ProvisioningOutcome::NetworkError` until real release infrastructure
+    exists to populate it.
+
+  **A third, new RAM-only exception, distinct in shape from the other
+  two.** A fetched Tor binary is neither the file-transfer exception
+  (content meant for disk) nor the identity/contacts exception (precious,
+  secret, re-offered every run) — its RAM-only tension is entirely about
+  the one-time *network act* of fetching it, the metadata-leak moment.
+  Once fetched-and-verified, caching it across runs is strictly *better*
+  for the threat model than re-fetching every run would be (that would
+  mean *more* "this device is about to run Tor" leak events, not fewer).
+  Consent therefore gates the *act of fetching* — every single
+  `/tor fetch agree`, never remembered/persisted — never merely *using*
+  an already-cached, still-verified binary on a later run.
+
+  **REPL** (`src/main.cpp`): `/tor start` now catches
+  `NoTorBinaryFoundError` specifically and points at the new
+  `/tor fetch` — no-arg shows the metadata-leak warning and stops there
+  (same "no-arg shows the warning without enabling anything" shape as
+  `/enablecontacts`); `/tor fetch agree` runs the fetch synchronously on
+  the REPL's own thread, consistent with every other network command here.
+
+  **TUI** (`src/tui/`): reuses the same typed-confirmation vocabulary
+  (`/tor fetch` / `/tor fetch agree` in `submit_line()`) rather than a
+  new keybinding — `App::set_tor_fetch_callback()` mirrors
+  `set_tor_launch_callback()`'s indirection exactly (`App` has no
+  `core::TorProvisioner` reference), and `src/tui/main.cpp` owns the
+  actual `TorProvisioner` plus a tracked (never detached) `tor_fetch_thread`
+  mirroring `tor_thread`/`file_send_threads`. The `T`-shortcut Tor status
+  line shows `"Tor: no installation found — run /tor fetch to download it"`
+  on `NoTorBinaryFoundError` instead of the generic error text.
+
+  **Explicit non-goals for this pass** (client-side runtime code only):
+  no release/CI pipeline that actually produces/signs a real bundled
+  `tor/` directory or hosts a real fetch URL; no bundling/auto-installing
+  `gpgv` itself (fails closed instead); no archive extraction; no support
+  for platforms without a known Tor build in this pass
+  (`ProvisioningOutcome::NoReleaseForPlatform`); no change to the
+  existing system-Tor trust model. See "Future: bundled/auto-provisioned
+  Tor" below for what's still genuinely unbuilt.
+
+  Test coverage: `self_path_test`, `gpg_verify_test` (ephemeral test-only
+  keypair, skips gracefully if `gpg`/`gpgv` aren't installed),
+  `tor_signing_keys_test` (format sanity, always runs even against
+  placeholder data), `tor_locator_bundled_test` (search-order/gating via
+  `exe_dir_override`/`cache_dir_override` test seams), `http_fetch_test`
+  (protocol-restriction and failure-reporting paths — real body-retrieval/
+  timeout behavior against a live HTTPS endpoint is manual-only, since
+  `http_fetch()`'s HTTPS-only restriction makes a plaintext local fixture
+  server unreachable by the code under test), `tor_provisioner_test` (the
+  single most safety-critical assertion: `fetch_and_install(false)` throws
+  before any network access).
+
 ### `src/main.cpp`
 
 A working IRC-style terminal REPL: `/listen`, `/listen-local <port>`,
@@ -1900,58 +2059,43 @@ authority." Don't implement peer-vote-based verification for anything
 security-relevant; if this comes up, it means signing/reproducible-builds
 work is overdue, not that the vote count needs tuning.
 
-## Future: bundled/auto-provisioned Tor (concept, not implemented)
+## Future: bundled/auto-provisioned Tor — release pipeline (concept, not implemented)
 
-`core::TorLifecycle` (implemented, see Architecture above) covers "detect
-or launch a Tor the user already has" — genuinely useful, but still
-requires Tor to be installed somewhere on the system first. The next step,
-explicitly deferred rather than half-built now: ship "tiny Tor" binaries
-for Linux/macOS/Windows (or otherwise guarantee one is always available)
-so a completely fresh install works with zero prerequisites — "dummy
-proof," in the sense that a first-time user does nothing beyond running
-Rootless itself.
+The **client-side** half of this is implemented — see "Auto-provisioned
+Tor" under `src/core/` above: a user with no Tor installed can either use
+a release-shipped `tor/` binary next to the executable, or opt in to
+fetching Tor Project's official signed Tor over HTTPS, both real-GPG-
+verified before ever being trusted. What's genuinely still unbuilt, and
+was always out of scope for that pass:
 
-**Reality check that shapes this idea, worth writing down before it's
-forgotten:** literally compiling Tor from source *on the end user's
-machine* is incompatible with "dummy proof" — Tor is an autotools project
-needing libevent/openssl/zlib dev headers and a C toolchain, nothing like
-`src/tui/`'s clean CMake `FetchContent` story for FTXUI. "Bundle prebuilt
-binaries" and "build one from source automatically" reconcile into one
-coherent design only if the build (or, simpler, fetching Tor Project's own
-official signed prebuilt binaries — the "Expert Bundle," the same thing
-Tor Browser/Orbot ship) happens once, at **Rootless's own release/CI
-time** — the end user always receives a ready-to-run binary next to the
-app, never builds or fetches anything themselves.
-
-- **Where it lives**: a `tor/` directory next to the Rootless executable
-  (resolved via each platform's "path of the running executable" API —
-  `/proc/self/exe`, `_NSGetExecutablePath`, `GetModuleFileNameW`).
-  `net::find_tor_binary()`'s search list (see `src/net/` above) gets
-  exactly one new entry prepended, checked before system paths — a
-  trivial addition to existing machinery, no new runtime code needed.
-- **Provenance is a direct instance of "Future: self-distribution and
-  trust bootstrapping" above, not a new problem.** Verify a fetched Tor
-  Expert Bundle using that section's exact two-question split: *"is this
-  identical to what the signer signed?"* (GPG signature check against Tor
-  Project's key, safe to do from any mirror) and *"is the signing key
-  itself legitimate?"* (TOFU/cross-publication-pin Tor Project's key
-  fingerprint, the same way that section already prescribes for
-  Rootless's own future release key). For any platform without an
-  official Expert Bundle, a maintainer/CI from-source build fills the gap
-  — never the end user's machine — signed with Rootless's own release key
-  like every other shipped artifact.
-- **What "dummy proof" means here, concretely**: first run just works,
-  zero prompts, zero network fetches at runtime. It explicitly does **not**
-  mean building Tor's autotools tree on the user's machine, and does not
-  mean silently fetching anything unverified at first-run time.
-- **A genuinely new release-engineering category**, separate from the
-  CMake build entirely: packaging/signing/publishing a companion binary
-  per platform (Linux x86_64/arm64, macOS x86_64/arm64, Windows x86_64),
-  with its own key material and its own update cadence (when does a
-  Rootless release pick up the next Tor Expert Bundle release?).
-  `CMakeLists.txt` and the existing vcpkg/pkg-config/`FetchContent`
-  dependency resolution stay completely untouched — this fetch/verify
-  step lives in release tooling, never at C++ build time.
+- **A real release/CI pipeline** that actually produces the bundled
+  `tor/` directory contents and hosts `core::TorProvisioner`'s fetch
+  target — this repo has zero CI/release tooling today (see the
+  still-open CI roadmap item). The fetch/verify step belongs in release
+  tooling, never at C++ build time; `CMakeLists.txt` and the existing
+  vcpkg/pkg-config/`FetchContent` dependency resolution stay untouched by
+  it (curl was added for the *runtime* fetch client, a separate concern).
+- **Real Tor Project signing keys.** `net/tor_signing_keys.hpp` still
+  holds placeholder data (`kUsingPlaceholderSigningKeys = true`) — see
+  that file's own banner comment and the write-up above for why an
+  automated web-sourced fingerprint was deliberately rejected rather than
+  trusted. Populating this for real, by hand, against Tor Project's own
+  published signing-keys page, is a prerequisite before either
+  provisioning path can ever actually succeed against a genuine release.
+- **Archive extraction.** Tor Project's real Expert Bundle is a
+  `.tar.gz`/`.zip`, not a raw binary; `core::TorProvisioner` currently
+  expects the fetch URL to already serve an extracted binary + signature.
+  Release tooling is responsible for that one-time repackaging step (or a
+  future pass could teach the client to extract an archive itself,
+  shelling out to `tar`/similar — deliberately not built now).
+- **Packaging/signing/publishing a companion binary per platform** (Linux
+  x86_64/arm64, macOS x86_64/arm64, Windows x86_64), with its own key
+  material and its own update cadence (when does a Rootless release pick
+  up the next Tor release?) — a genuinely new release-engineering
+  category, separate from the CMake build entirely.
+- Provenance verification itself is a direct instance of "Future:
+  self-distribution and trust bootstrapping" below, not a new problem —
+  already applied above, not re-derived here.
 
 ## Future: Android port, GrapheneOS-first (concept, not implemented)
 
@@ -2096,8 +2240,26 @@ No "recent contacts," no chat history, no membership list.
   manage that external process's lifecycle — detecting or launching a
   system-installed `tor` binary — but this doesn't change the line above:
   Tor is still never linked into `rootless_core`, only supervised as a
-  subprocess. A future bundled/auto-provisioned Tor binary (see "Future:
-  bundled/auto-provisioned Tor" above) doesn't change this either — it
-  would still be an external binary launched as a subprocess, just one
-  Rootless ships next to itself instead of relying on the system to
-  provide.
+  subprocess. The bundled/fetched Tor binary implemented under "Auto-
+  provisioned Tor" (`src/core/` above) doesn't change this either — it's
+  still an external binary launched as a subprocess, just one Rootless
+  ships or fetches for itself instead of relying on the system to
+  provide. The remaining release-pipeline work is tracked under "Future:
+  bundled/auto-provisioned Tor — release pipeline" above.
+- **libcurl** (HTTPS fetch for `core::TorProvisioner` — `net/http_fetch.hpp`)
+  — resolved the same dual-path way as libsodium/liblzma:
+  `find_package(CURL QUIET)` (vcpkg/CMake's built-in module) with a
+  `pkg-config` fallback (module `libcurl`). Not held to the crypto bar
+  above — it only ever moves bytes over HTTPS; the actual trust decision
+  is the separate GPG check in `net/tor_provenance.hpp`, not TLS. Its
+  vcpkg feature set is trimmed to `ssl` only (`default-features: false`),
+  since this project never needs curl's ftp/ldap/etc. protocols. Also
+  worth noting: `liboqs`'s own vcpkg port already depends on OpenSSL
+  unconditionally, so curl's OpenSSL backend on Linux/macOS reuses a
+  library already necessarily present in the build rather than adding a
+  second one; Windows gets Schannel instead, no OpenSSL either way.
+- **`gpgv`** (Tor-release signature verification — `net/gpg_verify.hpp`)
+  is handled exactly like Tor itself: a runtime dependency shelled out to
+  via a located binary, never linked. If absent (common on Windows, which
+  has no GnuPG by default), provisioning fails closed rather than skipping
+  verification — see "Auto-provisioned Tor" above.
