@@ -55,14 +55,10 @@ std::vector<std::string> well_known_paths() {
 #endif
 
 #ifdef _WIN32
-// Paths handed to gpgv must use forward slashes: Git for Windows' MSYS
-// gpgv rejects a backslash --keyring path outright ("invalid key resource
-// URL ... keyblock resource '(null)': General error") when invoked
-// directly via CreateProcess — MSYS argv path conversion only happens for
-// an MSYS parent, and a native parent passes the raw string through.
-// Forward-slash Windows paths are accepted by gpgv and every Windows API
-// involved. Found via CI's first real-MSVC run: the same invocation
-// verified fine with POSIX-style paths and failed with backslash ones.
+// Data-file paths handed to gpgv are forward-slashed so an MSYS-built
+// gpgv (e.g. Git for Windows', the most common one actually present)
+// handles them cleanly; a native build accepts them too. The --keyring
+// path needs stronger treatment than this — see verify_detached_signature.
 std::string to_forward_slashes(std::string path) {
     for (char& c : path) {
         if (c == '\\') {
@@ -93,7 +89,11 @@ bool is_regular_executable_file(const std::string& path) {
 // capture_version_output() in spirit, but reports an exit code instead of
 // captured output — gpgv's own exit status is the actual signal needed
 // here, its stdout/stderr are discarded (redirected to the null device).
-std::optional<int> run_and_wait(const std::string& gpgv_path, const std::vector<std::string>& args) {
+// working_directory, when non-empty, sets the child's cwd — needed on
+// Windows so --keyring can be passed colon-free (see
+// verify_detached_signature below).
+std::optional<int> run_and_wait(const std::string& gpgv_path, const std::vector<std::string>& args,
+                                const std::string& working_directory = {}) {
 #ifdef _WIN32
     std::string command_line = "\"" + gpgv_path + "\"";
     for (const auto& arg : args) {
@@ -104,7 +104,8 @@ std::optional<int> run_and_wait(const std::string& gpgv_path, const std::vector<
     startup_info.cb = sizeof(startup_info);
     PROCESS_INFORMATION process_info{};
     BOOL ok = CreateProcessA(gpgv_path.c_str(), command_line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                             nullptr, nullptr, &startup_info, &process_info);
+                             nullptr, working_directory.empty() ? nullptr : working_directory.c_str(),
+                             &startup_info, &process_info);
     if (!ok) {
         return std::nullopt;
     }
@@ -132,6 +133,14 @@ std::optional<int> run_and_wait(const std::string& gpgv_path, const std::vector<
     posix_spawn_file_actions_init(&file_actions);
     posix_spawn_file_actions_addopen(&file_actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addopen(&file_actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!working_directory.empty()) {
+        // Same call (and the same macOS >= 10.15 note) as process.cpp's
+        // ChildProcess::launch(). No POSIX caller currently passes this —
+        // POSIX absolute paths are colon-free, so the Windows workaround
+        // below isn't needed there — but the two backends must not
+        // silently diverge in behavior.
+        posix_spawn_file_actions_addchdir_np(&file_actions, working_directory.c_str());
+    }
 
     pid_t pid = -1;
     int rc = posix_spawn(&pid, gpgv_path.c_str(), &file_actions, nullptr, argv.data(), environ);
@@ -219,10 +228,25 @@ GpgVerificationStatus verify_detached_signature(const std::string& gpgv_path, co
     }
 
 #ifdef _WIN32
-    std::optional<int> exit_code = run_and_wait(
-        gpgv_path,
-        {"--keyring", to_forward_slashes(keyring_path), to_forward_slashes(signature_path),
-         to_forward_slashes(file_path)});
+    // gpgv's --keyring argument goes through GnuPG's key-resource parser,
+    // which treats any name containing a colon as a URL and rejects it
+    // ("invalid key resource URL ... keyblock resource '(null)': General
+    // error") — reproduced byte-for-byte identically with Linux gpgv and a
+    // deliberately colon-containing path, so it's shared GnuPG behavior,
+    // not an MSYS quirk. On Windows *every* absolute path carries a
+    // drive-letter colon, so no absolute form can work at all. Workaround:
+    // run gpgv with its working directory set to the keyring's parent and
+    // pass "./<filename>" — the "./" is load-bearing, since GnuPG resolves
+    // a slash-free keyring name relative to its homedir, not the cwd. The
+    // signature/data files are opened as plain files, not key resources —
+    // absolute (forward-slashed) paths are fine for those, confirmed
+    // directly: gpgv read them even while the keyring resource failed.
+    std::filesystem::path keyring(keyring_path);
+    std::optional<int> exit_code =
+        run_and_wait(gpgv_path,
+                     {"--keyring", "./" + keyring.filename().string(), to_forward_slashes(signature_path),
+                      to_forward_slashes(file_path)},
+                     keyring.parent_path().string());
 #else
     std::optional<int> exit_code =
         run_and_wait(gpgv_path, {"--keyring", keyring_path, signature_path, file_path});
