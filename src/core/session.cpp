@@ -109,6 +109,22 @@ std::vector<unsigned char> serialize_text_envelope(const TextEnvelope& envelope)
     return w.data();
 }
 
+std::vector<unsigned char> serialize_relayed_text_envelope(const RelayedTextEnvelope& envelope) {
+    WireWriter w;
+    w.write_u8(static_cast<std::uint8_t>(MessageKind::RelayedText));
+    w.write_length_prefixed(
+        std::vector<unsigned char>(envelope.original_sender_fingerprint.begin(), envelope.original_sender_fingerprint.end()));
+    w.write_length_prefixed(std::vector<unsigned char>(envelope.text.begin(), envelope.text.end()));
+    return w.data();
+}
+
+std::vector<unsigned char> serialize_relay_status_envelope(const RelayStatusEnvelope& envelope) {
+    WireWriter w;
+    w.write_u8(static_cast<std::uint8_t>(MessageKind::RelayStatus));
+    w.write_u8(envelope.enabled ? 1 : 0);
+    return w.data();
+}
+
 std::vector<unsigned char> serialize_file_metadata_envelope(const FileMetadataEnvelope& envelope) {
     WireWriter w;
     w.write_u8(static_cast<std::uint8_t>(MessageKind::FileMetadata));
@@ -147,6 +163,17 @@ ReceivedEnvelope deserialize_envelope(const std::vector<unsigned char>& bytes) {
     case MessageKind::Text: {
         auto text_bytes = r.read_length_prefixed();
         TextEnvelope envelope{std::string(text_bytes.begin(), text_bytes.end())};
+        return ReceivedEnvelope{kind, std::move(envelope)};
+    }
+    case MessageKind::RelayedText: {
+        auto fingerprint_bytes = r.read_length_prefixed();
+        auto text_bytes = r.read_length_prefixed();
+        RelayedTextEnvelope envelope{std::string(fingerprint_bytes.begin(), fingerprint_bytes.end()),
+                                     std::string(text_bytes.begin(), text_bytes.end())};
+        return ReceivedEnvelope{kind, std::move(envelope)};
+    }
+    case MessageKind::RelayStatus: {
+        RelayStatusEnvelope envelope{r.read_u8() != 0};
         return ReceivedEnvelope{kind, std::move(envelope)};
     }
     case MessageKind::FileMetadata: {
@@ -263,6 +290,15 @@ void Session::send_serialized_envelope(const std::vector<unsigned char>& seriali
 }
 
 void Session::send_text(const std::string& text) { send_serialized_envelope(serialize_text_envelope(TextEnvelope{text})); }
+
+void Session::send_relayed_text(const std::string& original_sender_fingerprint, const std::string& text) {
+    send_serialized_envelope(
+        serialize_relayed_text_envelope(RelayedTextEnvelope{original_sender_fingerprint, text}));
+}
+
+void Session::send_relay_status(bool enabled) {
+    send_serialized_envelope(serialize_relay_status_envelope(RelayStatusEnvelope{enabled}));
+}
 
 void Session::send_file_metadata(const FileMetadataEnvelope& metadata) {
     send_serialized_envelope(serialize_file_metadata_envelope(metadata));

@@ -159,6 +159,15 @@ std::vector<std::string> SessionManager::connected_peers() const {
     return peers;
 }
 
+void SessionManager::set_relay_enabled(bool enabled) noexcept {
+    bool changed = relay_enabled_.exchange(enabled) != enabled;
+    if (changed) {
+        broadcast_relay_status(enabled);
+    }
+}
+
+bool SessionManager::relay_enabled() const noexcept { return relay_enabled_.load(); }
+
 void SessionManager::send_text(const std::string& text) {
     std::lock_guard<std::mutex> lock(session_mutex_);
     std::size_t sent_to = 0;
@@ -194,6 +203,55 @@ void SessionManager::send_text(const std::string& text) {
     }
     if (sent_to == 0) {
         throw std::runtime_error("not connected to any peer");
+    }
+}
+
+void SessionManager::relay_text_to_others(const std::string& original_sender_fingerprint, const std::string& text) {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    for (auto& [fingerprint, entry] : sessions_) {
+        if (fingerprint == original_sender_fingerprint || !entry.session.has_value()) {
+            continue;
+        }
+        try {
+            entry.session->send_relayed_text(original_sender_fingerprint, text);
+        } catch (const crypto::NoSendingChainYetError&) {
+            // Same expected/recoverable state send_text() handles above —
+            // this peer is the Double Ratchet responder for every guest,
+            // so it can't send to one who hasn't spoken yet. Unlike
+            // send_text(), this is triggered by receiving a message, not
+            // by the user explicitly trying to send one, so there's no
+            // caller waiting on an explanation — just skip this recipient
+            // silently and let the fan-out continue.
+        } catch (const std::exception&) {
+            // Never reset entry.session here — same single-writer
+            // invariant as send_text() above.
+            entry.session->close();
+        }
+    }
+    // Deliberately no "zero recipients" throw, unlike send_text(): being
+    // the only other person in the room is a completely normal state to
+    // relay into, not an error, and this isn't a user-facing call a
+    // caller is blocking on an exception from.
+}
+
+void SessionManager::broadcast_relay_status(bool enabled) {
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    for (auto& [fingerprint, entry] : sessions_) {
+        if (!entry.session.has_value()) {
+            continue;
+        }
+        try {
+            entry.session->send_relay_status(enabled);
+        } catch (const crypto::NoSendingChainYetError&) {
+            // This peer hasn't sent us a first message yet, so we have no
+            // sending chain to them regardless of relay mode — they'll
+            // learn our current relay state via run_reader_loop()'s
+            // first-message trigger instead, once they do speak.
+        } catch (const std::exception&) {
+            // Never reset entry.session here — same single-writer
+            // invariant as send_text()/relay_text_to_others() above.
+            entry.session->close();
+        }
     }
 }
 
@@ -457,6 +515,14 @@ void SessionManager::adopt_session(Session session) {
 }
 
 void SessionManager::run_reader_loop(std::string peer_fingerprint) {
+    // Tracks whether we've told this peer our current relay_enabled_
+    // state yet — local to this one connection's dedicated thread, so no
+    // synchronization is needed for it. Set the first (and only the
+    // first) time any envelope is received from them, regardless of its
+    // kind — see the trigger below for why that's the earliest point
+    // it's even possible to tell them anything.
+    bool told_relay_status = false;
+
     while (true) {
         // Snapshot a pointer to this peer's session without holding the
         // lock across the blocking receive_text() call below — see the
@@ -483,7 +549,35 @@ void SessionManager::run_reader_loop(std::string peer_fingerprint) {
             ReceivedEnvelope envelope = session->receive();
             switch (envelope.kind) {
             case MessageKind::Text: {
-                notify_message(peer_fingerprint, std::get<TextEnvelope>(envelope.payload).text);
+                const std::string& text = std::get<TextEnvelope>(envelope.payload).text;
+                notify_message(peer_fingerprint, text);
+                if (relay_enabled_.load()) {
+                    relay_text_to_others(peer_fingerprint, text);
+                }
+                break;
+            }
+            case MessageKind::RelayedText: {
+                // Terminal/display-only — deliberately never calls
+                // relay_text_to_others() again here, even if
+                // relay_enabled_ is true on this peer too. Only a
+                // freshly-decrypted Text envelope is ever eligible for
+                // relay; re-relaying an already-relayed message would
+                // both loop and attribute nothing new (the original
+                // sender is already carried in the envelope).
+                const auto& relayed = std::get<RelayedTextEnvelope>(envelope.payload);
+                notify_message(relayed.original_sender_fingerprint, relayed.text);
+                break;
+            }
+            case MessageKind::RelayStatus: {
+                bool enabled = std::get<RelayStatusEnvelope>(envelope.payload).enabled;
+                if (enabled) {
+                    notify_status("peer " + peer_fingerprint +
+                                  " has room relay ON — anything you send here may be seen by everyone else "
+                                  "connected to them, not just this one peer");
+                } else {
+                    notify_status("peer " + peer_fingerprint + " turned room relay OFF — this is a private 1:1 "
+                                  "conversation again");
+                }
                 break;
             }
             case MessageKind::FileMetadata: {
@@ -521,6 +615,26 @@ void SessionManager::run_reader_loop(std::string peer_fingerprint) {
                 }
                 break;
             }
+            }
+
+            // Told at most once per connection, right after the very
+            // first envelope we ever receive from this peer, regardless
+            // of its kind — this is the earliest point it's even
+            // possible: if we're the Double Ratchet responder (they
+            // dialed in), receiving their first message is exactly what
+            // establishes our sending chain to them (there is no earlier
+            // "on connect" hook we could send from); if we're the
+            // initiator, our sending chain existed from the start, so
+            // this fires just as promptly. Only sends anything if relay
+            // is actually on at this moment — the common non-relay case
+            // stays silent, matching today's unaffected behavior. A later
+            // toggle is instead covered by set_relay_enabled()'s own
+            // broadcast_relay_status() call, not by re-checking here.
+            if (!told_relay_status) {
+                told_relay_status = true;
+                if (relay_enabled_.load()) {
+                    session->send_relay_status(true);
+                }
             }
         } catch (const std::exception&) {
             std::lock_guard<std::mutex> lock(session_mutex_);

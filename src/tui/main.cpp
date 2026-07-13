@@ -38,6 +38,13 @@ int main() {
     rootless::tui::IdentitySetupScreen identity_setup_screen;
     {
         auto identity_screen = ftxui::ScreenInteractive::Fullscreen();
+        // See the main screen's TrackMouse(false) call below for why —
+        // same reasoning applies here even though this screen has no
+        // scrollable content of its own: leaving FTXUI's mouse-tracking
+        // escape sequences enabled would still block ordinary
+        // click-drag copy of anything on screen for no benefit, since
+        // this screen has no mouse-driven interaction it would lose.
+        identity_screen.TrackMouse(false);
         identity_setup_screen.set_exit_callback([&identity_screen] { identity_screen.Exit(); });
         identity_screen.Loop(identity_setup_screen.component());
     }
@@ -52,6 +59,18 @@ int main() {
     rootless::tui::App app(manager, my_fingerprint, identity_outcome.vault, identity_outcome.password);
 
     auto screen = ftxui::ScreenInteractive::Fullscreen();
+
+    // FTXUI enables xterm-style mouse-tracking escape sequences by
+    // default (App::track_mouse_ defaults true), which grabs every
+    // click/drag for the app itself — the terminal emulator no longer
+    // handles them as ordinary text selection, so the usual click-drag
+    // (and its Ctrl/Cmd-C) copy of a fingerprint, onion address, safety
+    // number, or contact card silently stops working. Nothing in this UI
+    // actually depends on mouse input (menu/setup navigation already has
+    // full keyboard coverage — arrow keys, Enter, and 1/2/3/T shortcuts),
+    // so there's no functionality lost by turning tracking off, and doing
+    // so gives back ordinary, terminal-native text selection everywhere.
+    screen.TrackMouse(false);
 
     app.set_exit_callback([&screen] { screen.Exit(); });
 

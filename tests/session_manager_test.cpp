@@ -53,6 +53,31 @@ struct MessageSink {
     }
 };
 
+// Captures plain status strings (set_status_callback) — used below to
+// prove a RelayStatus notice actually reaches a peer, not just that
+// message delivery/attribution works.
+struct StatusSink {
+    std::mutex mutex;
+    std::vector<std::string> statuses;
+
+    auto callback() {
+        return [this](const std::string& text) {
+            std::lock_guard<std::mutex> lock(mutex);
+            statuses.push_back(text);
+        };
+    }
+
+    bool any_contains(const std::string& substring) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& s : statuses) {
+            if (s.find(substring) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 } // namespace
 
 int main() {
@@ -211,6 +236,130 @@ int main() {
     assert(wait_until([&]() { return frank_inbox.size() == 1; }, kTimeout));
     assert(frank_inbox.messages[0].peer_fingerprint == henry_fp);
     assert(frank_inbox.messages[0].text == "still alive after the hot-swap");
+
+    // (f) Opt-in room relay mode. A star topology — host with two guests
+    // that are NOT connected to each other (unlike the alice/bob/carol
+    // block above, which forms a full 3-way mesh and so can't exercise
+    // cross-guest bridging at all).
+    constexpr std::uint16_t kHostPort = 19305;
+    core::Identity host_identity;
+    core::Identity guest1_identity;
+    core::Identity guest2_identity;
+    std::string guest1_fp = guest1_identity.fingerprint();
+
+    // Declared before their respective SessionManagers below, not after —
+    // see the comment on guest1_status/guest2_status a few lines down for
+    // why declaration order here is actually load-bearing, not stylistic.
+    MessageSink host_inbox;
+    MessageSink guest2_inbox;
+
+    // Real bug, caught by AddressSanitizer while writing this test —
+    // read this before moving a Sink's declaration below its
+    // SessionManager anywhere in this file. Locals destruct in reverse
+    // declaration order; a SessionManager's destructor joins its own
+    // reader threads (see ~SessionManager()'s doc comment), but only
+    // *after* it starts running — until then, a still-live reader thread
+    // can fire a registered callback at any moment, including during the
+    // teardown window itself: every reader thread's catch block calls
+    // notify_status("disconnected from ...") unconditionally as it exits
+    // (see run_reader_loop()), so a StatusSink wired via
+    // set_status_callback() WILL receive at least one more write during
+    // its SessionManager's own destruction. If the Sink were declared
+    // *after* (and therefore destructed *before*) that SessionManager,
+    // that write lands in already-freed memory. Declaring the Sink first
+    // guarantees the opposite, safe order: the SessionManager (and every
+    // thread it owns) is fully torn down before the Sink it was writing
+    // into ever gets freed. MessageSink didn't need this same care above
+    // only because no message ever arrives during teardown in this file
+    // — notify_message() is never called from the catch/teardown path,
+    // unlike notify_status() — but it's still declared first here too,
+    // for the same reasoning, in case that ever stops being true.
+    StatusSink guest1_status;
+    StatusSink guest2_status;
+
+    core::SessionManager host(std::move(host_identity));
+    core::SessionManager guest1(std::move(guest1_identity));
+    core::SessionManager guest2(std::move(guest2_identity));
+
+    host.set_message_callback(host_inbox.callback());
+    guest2.set_message_callback(guest2_inbox.callback());
+    guest1.set_status_callback(guest1_status.callback());
+    guest2.set_status_callback(guest2_status.callback());
+
+    host.start_listening_locally(kHostPort);
+    guest1.connect_locally("127.0.0.1", kHostPort);
+    guest2.connect_locally("127.0.0.1", kHostPort);
+    assert(wait_until([&]() { return host.connected_peers().size() == 2; }, kTimeout));
+    assert(wait_until([&]() { return guest1.connected_peers().size() == 1; }, kTimeout));
+    assert(wait_until([&]() { return guest2.connected_peers().size() == 1; }, kTimeout));
+
+    // The host is the Double Ratchet *responder* for both guests (they
+    // dialed in via connect_locally), so — same precondition send_text()
+    // already documents — it has no sending chain to a guest until that
+    // guest has sent it at least one message first. Have guest2 speak
+    // once up front so the host *can* relay to it later; this has nothing
+    // to do with relay mode itself, it's the same ordinary precondition
+    // any direct send to guest2 would need too.
+    guest2.send_text("guest2 checking in");
+    assert(wait_until([&]() { return host_inbox.size() == 1; }, kTimeout));
+
+    // Relay defaults to off: guest1's message reaches the host (an
+    // ordinary direct Text message) but must NOT reach guest2 — this is
+    // the regression test proving today's reported "bug" is actually
+    // correct default behavior, not something this change should alter.
+    assert(!host.relay_enabled());
+    guest1.send_text("hello host, just us");
+    assert(wait_until([&]() { return host_inbox.size() == 2; }, kTimeout));
+    assert(host_inbox.messages[1].peer_fingerprint == guest1_fp);
+    assert(host_inbox.messages[1].text == "hello host, just us");
+    // Deterministic, not a race: with relay off there is no code path that
+    // could ever deliver anything to guest2, so no extra grace-period
+    // sleep is needed here.
+    assert(guest2_inbox.size() == 0);
+
+    // Both guests already have an established sending chain FROM the host
+    // (each has sent it at least one message above), so enabling relay
+    // now must broadcast the new state to both of them immediately, via
+    // set_relay_enabled()'s change-triggered broadcast_relay_status() —
+    // not just silently take effect.
+
+    // Enable relay on the host: guest1's next message must now also reach
+    // guest2, correctly attributed to guest1 (not the host).
+    host.set_relay_enabled(true);
+    assert(host.relay_enabled());
+    assert(wait_until([&]() { return guest1_status.any_contains("has room relay ON"); }, kTimeout));
+    assert(wait_until([&]() { return guest2_status.any_contains("has room relay ON"); }, kTimeout));
+
+    guest1.send_text("hello room, everyone should see this");
+    assert(wait_until([&]() { return guest2_inbox.size() == 1; }, kTimeout));
+    assert(guest2_inbox.messages[0].peer_fingerprint == guest1_fp);
+    assert(guest2_inbox.messages[0].text == "hello room, everyone should see this");
+    // The host's own direct-Text path is unaffected — it still sees the
+    // message exactly once (not double-counted by its own relay).
+    assert(wait_until([&]() { return host_inbox.size() == 3; }, kTimeout));
+    assert(host_inbox.messages[2].peer_fingerprint == guest1_fp);
+    assert(host_inbox.messages[2].text == "hello room, everyone should see this");
+
+    // A guest that connects *after* relay is already on has no
+    // pre-existing sending chain to broadcast into — it must instead
+    // learn the current state via run_reader_loop()'s first-message
+    // trigger, the moment it sends the host anything at all.
+    core::Identity guest3_identity;
+    StatusSink guest3_status; // declared before guest3 below — see the ordering comment above
+    core::SessionManager guest3(std::move(guest3_identity));
+    guest3.set_status_callback(guest3_status.callback());
+    guest3.connect_locally("127.0.0.1", kHostPort);
+    assert(wait_until([&]() { return host.connected_peers().size() == 3; }, kTimeout));
+    guest3.send_text("guest3 arriving after relay was already on");
+    assert(wait_until([&]() { return guest3_status.any_contains("has room relay ON"); }, kTimeout));
+
+    // Turning relay back off must also broadcast to everyone still
+    // reachable, so a warned peer is told it's safe again.
+    host.set_relay_enabled(false);
+    assert(!host.relay_enabled());
+    assert(wait_until([&]() { return guest1_status.any_contains("turned room relay OFF"); }, kTimeout));
+    assert(wait_until([&]() { return guest2_status.any_contains("turned room relay OFF"); }, kTimeout));
+    assert(wait_until([&]() { return guest3_status.any_contains("turned room relay OFF"); }, kTimeout));
 
     std::printf("all tests passed\n");
     return 0;

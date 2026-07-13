@@ -7,6 +7,7 @@
 #include "net/tor_controller.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -129,6 +130,34 @@ public:
 
     std::vector<std::string> connected_peers() const; // sorted, full fingerprints; empty if none
 
+    // Opt-in "host a room" relay mode — off by default, and behavior is
+    // byte-for-byte identical to before this existed while it stays off.
+    // When on, a Text message received from any connected peer is also
+    // re-sent (re-encrypted, per recipient) to every *other* connected
+    // peer via a RelayedTextEnvelope carrying the original sender's
+    // fingerprint, so recipients attribute it correctly rather than to
+    // this peer. This is a real, deliberate trust-model carve-out for
+    // this mode specifically: enabling it means this peer decrypts and
+    // re-encrypts messages between other connected peers who did not
+    // choose it as a trusted contact — the same trust model as an IRC
+    // operator, not a change to the strict end-to-end guarantee that
+    // still holds unconditionally for anyone who never enables this (see
+    // CLAUDE.md's "Multi-peer support" section for the full writeup).
+    // Safe to toggle at any time from any thread — see relay_enabled_'s
+    // own comment for why an atomic flag suffices here with no mutex.
+    //
+    // When this actually changes the value, every currently-reachable
+    // connected peer is told the new state via a RelayStatusEnvelope (see
+    // broadcast_relay_status()) — this is how a peer already connected to
+    // you finds out you just turned relay on, so they can be warned that
+    // messages they send here may now be seen by others. A peer who
+    // connects while relay is *already* on learns it a different way —
+    // see run_reader_loop()'s first-received-message trigger — since a
+    // freshly-accepted connection has no sending chain to proactively
+    // notify anyone over yet (see that trigger's own comment).
+    void set_relay_enabled(bool enabled) noexcept;
+    bool relay_enabled() const noexcept;
+
     // Fans out over each connected peer's own pairwise Session::send_text —
     // one independent send per peer, reusing existing crypto/wire code
     // entirely. A send failing to one peer only drops that one peer (its
@@ -204,6 +233,35 @@ private:
     void adopt_session(Session session);
     void run_reader_loop(std::string peer_fingerprint);
 
+    // Fans a just-received Text message out to every connected peer other
+    // than original_sender_fingerprint, wrapped as RelayedText — called
+    // from run_reader_loop() only when relay_enabled_ is true, and only
+    // for a freshly-decrypted Text envelope, never for an already-relayed
+    // one (see MessageKind::RelayedText's dispatch case for that
+    // invariant). Mirrors send_text()'s locking/error-handling exactly
+    // (session_mutex_ -> Session::ratchet_mutex_, catch
+    // NoSendingChainYetError as an expected/recoverable protocol state,
+    // catch other exceptions by closing — never resetting — that one
+    // entry, preserving SessionEntry's single-writer invariant). Unlike
+    // send_text(), never throws on zero other recipients (completely
+    // normal when only two peers are in the room) and must never let an
+    // exception escape into the calling reader thread.
+    void relay_text_to_others(const std::string& original_sender_fingerprint, const std::string& text);
+
+    // Tells every currently-reachable connected peer this manager's new
+    // relay_enabled_ value, via RelayStatusEnvelope — called from
+    // set_relay_enabled() only when the value actually changed. Same
+    // locking/error-handling shape as relay_text_to_others() (no
+    // skip-the-sender exclusion here, since this isn't relaying anyone
+    // else's message — it's telling everyone about *our own* state), and
+    // the same "never throws, never lets an exception escape" contract,
+    // since this is an internal side effect of a state change, not
+    // something any caller is blocking on. A peer with no sending chain
+    // to us yet (NoSendingChainYetError) is silently skipped — they'll
+    // learn our current state via run_reader_loop()'s first-message
+    // trigger once they do speak.
+    void broadcast_relay_status(bool enabled);
+
     // Joins and erases every entry whose session has already gone (caller
     // must hold session_mutex_) — a reader thread can't join itself, so
     // this is the one place that reaping happens, mirroring where the
@@ -238,6 +296,13 @@ private:
 
     mutable std::mutex session_mutex_;
     std::map<std::string, SessionEntry> sessions_; // key = peer_fingerprint()
+
+    // A plain independent flag with no compound invariant tying it to
+    // sessions_/session_mutex_ — read once per received Text message from
+    // whichever reader thread that happens to be on, written from
+    // whichever thread calls set_relay_enabled() — so std::atomic alone
+    // is sufficient, no mutex needed.
+    std::atomic<bool> relay_enabled_{false};
 
     // Deliberately a separate lock from session_mutex_ rather than reusing
     // it — file-transfer reassembly bookkeeping (many messages spanning

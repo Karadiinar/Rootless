@@ -78,6 +78,19 @@ public:
     // text/file send paths.
     void send_text(const std::string& text);
 
+    // Sends a RelayedTextEnvelope — used only by a peer with relay mode
+    // enabled (SessionManager::relay_enabled()) to re-wrap a Text message
+    // it received from one connected peer before forwarding it to another,
+    // preserving the original sender's fingerprint for correct
+    // attribution. See envelope.hpp's RelayedTextEnvelope doc comment.
+    void send_relayed_text(const std::string& original_sender_fingerprint, const std::string& text);
+
+    // Sends a RelayStatusEnvelope, telling this peer our own current
+    // relay_enabled() state. See envelope.hpp's RelayStatusEnvelope doc
+    // comment for why this exists and SessionManager for the two points
+    // it's actually called from.
+    void send_relay_status(bool enabled);
+
     // Blocks until one message arrives, decrypts and unpads it. Throws
     // std::runtime_error if the connection closes, a message fails to
     // authenticate, or (unlike receive() below) the message that arrived

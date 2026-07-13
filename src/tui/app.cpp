@@ -83,16 +83,20 @@ void App::push_log(LogKind kind, std::string text) {
 }
 
 void App::push_status(std::string text) {
-    // The one status string that deserves a visually distinct color: the
+    // Two status strings deserve a visually distinct color: the
     // out-of-band identity verification nudge that fires on every
-    // connect. It's easy to skim past as just another status line in
-    // plain text (see SessionManager::connect_via_tor/connect_locally/
-    // run_accept_loop, which all emit the same fixed wording) — a TUI
-    // with color is a real chance to make it harder to miss, not just
-    // decoration. Falls back to plain LogKind::Status if the wording ever
-    // changes; nothing breaks, it just loses the highlight.
-    LogKind kind =
-        text.find("compare safety numbers") != std::string::npos ? LogKind::SafetyReminder : LogKind::Status;
+    // connect, and a peer telling us they have room relay on (meaning
+    // anything we send them may be seen by others, not just them). Both
+    // are easy to skim past as just another status line in plain text
+    // (see SessionManager::connect_via_tor/connect_locally/run_accept_loop
+    // for the first, and run_reader_loop()'s MessageKind::RelayStatus case
+    // for the second) — a TUI with color is a real chance to make either
+    // harder to miss, not just decoration. Falls back to plain
+    // LogKind::Status if the wording ever changes; nothing breaks, it
+    // just loses the highlight.
+    bool is_trust_relevant =
+        text.find("compare safety numbers") != std::string::npos || text.find("has room relay ON") != std::string::npos;
+    LogKind kind = is_trust_relevant ? LogKind::SafetyReminder : LogKind::Status;
     push_log(kind, std::move(text));
 }
 
@@ -142,9 +146,14 @@ void App::push_help() {
     push_log(LogKind::Status, "  /addcontact <card> <nick> [--overwrite]  save a friend's contact card");
     push_log(LogKind::Status, "  /enablecontacts [agree]         enable local encrypted contacts storage");
     push_log(LogKind::Status,
+             "  /hostmode [on|off]              toggle room relay (share messages between everyone connected to "
+             "you); on automatically when you 'Host a room'");
+    push_log(LogKind::Status,
              "  /tor fetch [agree]              download Tor Project's official signed Tor (T on the main menu "
              "launches/detects it)");
     push_log(LogKind::Status, "  /contacts                       list saved contacts");
+    push_log(LogKind::Status, "  PageUp/PageDown                 scroll the chat log up/down (5 lines)");
+    push_log(LogKind::Status, "  Ctrl+Up/Ctrl+Down                scroll the chat log up/down (1 line)");
     push_log(LogKind::Status, "  /help                           show this message");
     push_log(LogKind::Status, "  /quit                           exit");
     push_log(LogKind::Status, "  <anything else>                sent as a message to every currently connected peer");
@@ -325,6 +334,23 @@ void App::submit_line(const std::string& line) {
                                           "protected only by your password.");
                 push_log(LogKind::Status, "run /enablecontacts agree to confirm");
             }
+        } else if (command == "/hostmode") {
+            std::string arg;
+            iss >> arg;
+            if (arg == "on") {
+                manager_.set_relay_enabled(true);
+                push_log(LogKind::Status,
+                         "room relay is ON — everyone connected to you will see everyone else's messages, "
+                         "attributed to who actually sent them. This peer now decrypts and re-encrypts relayed "
+                         "messages between your other connections, like an IRC operator would.");
+            } else if (arg == "off") {
+                manager_.set_relay_enabled(false);
+                push_log(LogKind::Status, "room relay is OFF — back to strictly private 1:1 sessions only.");
+            } else {
+                push_log(LogKind::Status,
+                         std::string("room relay is currently ") + (manager_.relay_enabled() ? "ON" : "OFF") +
+                             " — run /hostmode on or /hostmode off to change it.");
+            }
         } else if (command == "/tor") {
             std::string sub;
             std::string fetch_arg;
@@ -420,6 +446,12 @@ ftxui::Element App::render_sidebar() const {
     return vbox(std::move(lines));
 }
 
+int App::max_log_scroll_offset() const {
+    int visible = std::max(1, ftxui::Terminal::Size().dimy - 6); // status bar + borders + input line overhead
+    int total = static_cast<int>(log_.size());
+    return std::max(0, total - visible);
+}
+
 ftxui::Element App::render_log_pane() const {
     using namespace ftxui;
 
@@ -427,15 +459,49 @@ ftxui::Element App::render_log_pane() const {
     // manually computed visible window over the bounded log, sliced by
     // the current terminal height and scroll_offset_. Simple and fully
     // understood, appropriate for a "not heavy" TUI.
-    int visible = std::max(1, Terminal::Size().dimy - 6); // status bar + borders + input line overhead
+    //
+    // Real bug, now fixed — read this before removing the clamp below.
+    // scroll_offset_ used to be subtracted from `total` with no upper
+    // bound: once it exceeded `total`, `end` (and therefore `begin`)
+    // clamped to 0 and the loop below ran zero iterations, rendering a
+    // completely blank pane instead of clamping to the oldest available
+    // window. A few PageUp presses (5 lines each) past a modest-length log
+    // was enough to hit this — from the user's side, the chat window
+    // appeared to stop scrolling and just went empty, indistinguishable
+    // from "not scrollable" at all. Clamping scroll_offset_ itself (not
+    // just what's rendered) is what max_log_scroll_offset() is shared with
+    // build_chat_screen()'s PageUp/PageDown handler for.
+    int visible = std::max(1, Terminal::Size().dimy - 6);
     int total = static_cast<int>(log_.size());
-    int end = std::max(0, total - scroll_offset_);
-    int begin = std::max(0, end - visible);
+    int offset = std::min(scroll_offset_, max_log_scroll_offset());
+
+    // When scrolled up, one row of `visible` is reserved for the
+    // indicator below rather than added on top of it — otherwise, any
+    // time the log has more entries than fit on screen (the exact
+    // condition under which scrolling ever matters), the window is
+    // already 100% full of real log lines with zero spare row, so an
+    // indicator simply appended after them is never actually drawn: it
+    // runs past the pane's fixed height and gets silently clipped. That
+    // defeated the whole point of adding it — always reserving its row
+    // up front is what makes it actually visible.
+    bool show_indicator = offset > 0;
+    int content_rows = show_indicator ? std::max(1, visible - 1) : visible;
+    int end = std::max(0, total - offset);
+    int begin = std::max(0, end - content_rows);
 
     Elements lines;
     for (int i = begin; i < end; ++i) {
         const LogEntry& entry = log_[static_cast<std::size_t>(i)];
         lines.push_back(text(entry.text) | color(color_for(entry.kind)));
+    }
+    // A visible confirmation that scrolling actually did something —
+    // without this, a scrolled-up view looks identical in shape to the
+    // pinned-to-latest view and is easy to mistake for the window simply
+    // not scrolling.
+    if (show_indicator) {
+        lines.push_back(text("-- scrolled up " + std::to_string(offset) +
+                              " lines (PageDown to go back down, or type to jump to latest) --") |
+                         dim);
     }
     return vbox(std::move(lines));
 }
@@ -463,13 +529,41 @@ ftxui::Component App::build_chat_screen() {
     };
     Component input = Input(&input_buffer_, "type a message or /command — /help for commands", input_option);
 
+    // Plain ArrowUp/ArrowDown are deliberately NOT bound here even though
+    // they'd read naturally for line-by-line scrolling: ftxui::Input
+    // already claims both (HandleArrowUp/HandleArrowDown in FTXUI's own
+    // input.cpp) for cursor movement inside the single-line text box, and
+    // CatchEvent's handler runs before the wrapped component ever sees the
+    // event — binding them here would silently steal normal text-editing
+    // behavior out from under whatever's typed in the input line.
+    // Ctrl+Up/Ctrl+Down are free precisely because Input only claims the
+    // Left/Right Ctrl variants (HandleLeftCtrl/HandleRightCtrl, word-wise
+    // cursor movement), not Up/Down — so those are used instead for a
+    // finer-grained complement to PageUp/PageDown's 5-line jump.
+    //
+    // Mouse wheel is deliberately NOT wired at all: doing so would require
+    // re-enabling FTXUI's mouse tracking (main.cpp's screen.TrackMouse
+    // call), which is exactly the change that broke ordinary terminal
+    // click-drag text selection/copy in the first place (see CLAUDE.md's
+    // "Real bug, now fixed" entry above) — the two are mutually exclusive
+    // under FTXUI's all-or-nothing TrackMouse toggle, and copy/paste of a
+    // fingerprint/onion address/safety number/contact card is the higher
+    // priority of the two.
     Component input_with_scroll = CatchEvent(input, [this](Event event) {
         if (event == Event::PageUp) {
-            scroll_offset_ += 5;
+            scroll_offset_ = std::min(scroll_offset_ + 5, max_log_scroll_offset());
             return true;
         }
         if (event == Event::PageDown) {
             scroll_offset_ = std::max(0, scroll_offset_ - 5);
+            return true;
+        }
+        if (event == Event::ArrowUpCtrl) {
+            scroll_offset_ = std::min(scroll_offset_ + 1, max_log_scroll_offset());
+            return true;
+        }
+        if (event == Event::ArrowDownCtrl) {
+            scroll_offset_ = std::max(0, scroll_offset_ - 1);
             return true;
         }
         return false;
@@ -584,6 +678,10 @@ ftxui::Component App::build_host_setup() {
             std::string onion = manager_.start_listening_via_tor();
             listen_status_ = onion + ".onion";
             push_log(LogKind::Status, "listening at " + onion + ".onion — share this with a peer");
+            manager_.set_relay_enabled(true);
+            push_log(LogKind::Status,
+                     "room relay is ON — everyone who connects to you will see everyone else's messages, "
+                     "attributed to who actually sent them. Run /hostmode off for strictly private 1:1 chat instead.");
             host_setup_error_.clear();
             active_screen_ = static_cast<int>(Screen::Chat);
         } catch (const std::exception& e) {
@@ -606,6 +704,10 @@ ftxui::Component App::build_host_setup() {
             manager_.start_listening_locally(port);
             listen_status_ = "127.0.0.1:" + std::to_string(port);
             push_log(LogKind::Status, "listening locally on 127.0.0.1:" + std::to_string(port));
+            manager_.set_relay_enabled(true);
+            push_log(LogKind::Status,
+                     "room relay is ON — everyone who connects to you will see everyone else's messages, "
+                     "attributed to who actually sent them. Run /hostmode off for strictly private 1:1 chat instead.");
             host_setup_error_.clear();
             active_screen_ = static_cast<int>(Screen::Chat);
         } catch (const std::exception& e) {

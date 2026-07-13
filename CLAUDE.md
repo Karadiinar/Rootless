@@ -1097,29 +1097,200 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
   override precedent as `Session`'s `handshake_timeout_ms` and
   `FileSender::open()`'s own `chunk_size` parameter.
 
-  **Multi-peer support (implemented) — mesh model, no server, no host
-  mode.** A "room" is nothing but the set of peers currently in the
-  registry — it emerges purely from who's been `/connect`-ed to or
-  accepted, with no dedicated room object, name, or membership protocol.
-  Every pair of participants keeps a completely ordinary pairwise
-  `Session` (full handshake + Double Ratchet, byte-for-byte unmodified);
-  `send_text()` fans a message out once per registered peer over that
-  peer's own `Session::send_text()` — a group is just several ordinary 1:1
-  conversations happening at once, reusing 100% of the existing
-  crypto/wire code. Two scope decisions were made deliberately, not by
-  oversight: **no automated peer discovery/gossip** — `net/frame.{hpp,cpp}`
-  carry opaque length-prefixed byte blobs with zero message-type
-  discriminator anywhere on the wire (`Session::receive_text()`
+  **Multi-peer support (implemented) — mesh model by default; opt-in room
+  relay mode on top of it.** A "room" is nothing but the set of peers
+  currently in the registry — it emerges purely from who's been
+  `/connect`-ed to or accepted, with no dedicated room object, name, or
+  membership protocol. Every pair of participants keeps a completely
+  ordinary pairwise `Session` (full handshake + Double Ratchet,
+  byte-for-byte unmodified); `send_text()` fans a message out once per
+  registered peer over that peer's own `Session::send_text()` — a group is
+  just several ordinary 1:1 conversations happening at once, reusing 100%
+  of the existing crypto/wire code. **No automated peer discovery/gossip**
+  remains a deliberate scope decision, unchanged by the relay mode below:
+  `net/frame.{hpp,cpp}` carry opaque length-prefixed byte blobs with zero
+  message-type discriminator anywhere on the wire (`Session::receive_text()`
   unconditionally parses every post-handshake frame as `EncryptedMessage`),
   so adding gossip would mean inventing a wire-level type tag; membership
   stays 100% manual (share onion addresses out-of-band, `/connect` to
-  each) rather than take that on. **No relay/hub** — a possible future
-  bandwidth optimization for larger rooms, not built. The **RAM-only
-  guarantee holds automatically and without any new code**: no membership
-  list, no "recent rooms," nothing about a room persists anywhere —
-  killing any one participant's process instantly wipes their entire view
-  of that room, the same per-`Session` guarantee as single-peer chat, just
-  multiplied across more sessions.
+  each). The **RAM-only guarantee holds automatically and without any new
+  code**: no membership list, no "recent rooms," nothing about a room
+  persists anywhere — killing any one participant's process instantly
+  wipes their entire view of that room, the same per-`Session` guarantee
+  as single-peer chat, just multiplied across more sessions.
+
+  **Opt-in room relay mode (implemented) —
+  `SessionManager::set_relay_enabled()`/`relay_enabled()`, `/hostmode
+  [on|off]`.** The mesh model above means a star topology (a "host" with
+  several guests, none of the guests connected to each other) has no relay
+  by default: a guest's message reaches the host and stops there, which is
+  correct for strict 1:1/contacts use but surprised a user who expected
+  "host a room" to behave like an actual group chat. Rather than making
+  relay-by-default the answer (which would risk silently bridging two of a
+  *client's* separate 1:1 contacts into each other — a real metadata leak
+  this project's threat model explicitly cares about), relay is a plain
+  `std::atomic<bool> relay_enabled_` on `SessionManager`, default `false`,
+  with behavior byte-for-byte identical to before this existed while it
+  stays off. The TUI's "Host a room" flow (`build_host_setup()`'s Tor and
+  local success paths, `src/tui/app.cpp`) turns it on automatically the
+  moment listening succeeds and logs an explicit notice explaining what
+  that means; `/hostmode [on|off]` (no arg shows current state) is
+  available as a manual toggle in both the TUI and the REPL, so — matching
+  this project's existing "no runtime client/server split, only an
+  onboarding convenience" stance (see `src/tui/`'s main-menu section
+  below) — a client can opt in manually and a host can opt back out. The
+  REPL's `/listen`/`/listen-local` deliberately do **not** auto-enable it:
+  unlike the TUI's menu selection, a bare `/listen` call has no equivalent
+  "I am choosing to host a room" signal to infer intent from, so the REPL
+  only prints a one-line tip suggesting `/hostmode on` rather than guessing.
+
+  **The actual trust-model trade-off, stated plainly, not buried:**
+  enabling relay means this peer decrypts every `Text` message it
+  receives and re-encrypts it fresh, per recipient, to every *other*
+  connected peer — a guest's message to "the room" is therefore visible in
+  plaintext to the host, exactly like an IRC operator can read every
+  message passing through their server. This is a real, deliberate carve-
+  out for this specific opt-in mode, not a change to the default
+  end-to-end guarantee: anyone who never enables relay (the unconditional
+  default, and the entirety of contacts/1:1 client mode) is completely
+  unaffected — their messages still go through exactly one pairwise
+  `Session`, never decrypted by anything but the intended recipient.
+
+  Mechanically: a new `MessageKind::RelayedText` (`core/envelope.hpp`)
+  carries `{original_sender_fingerprint, text}` — a `RelayedTextEnvelope`
+  — so a message the host relays still displays correctly attributed to
+  whoever actually sent it, not to the host, on the receiving guest's
+  screen. This needed no frontend changes at all: both the REPL's and the
+  TUI's incoming-message display already just print whatever fingerprint
+  `SessionManager`'s message callback was invoked with, so
+  `run_reader_loop()`'s `RelayedText` case simply calls
+  `notify_message(relayed.original_sender_fingerprint, relayed.text)` and
+  the UI is correct automatically. `Session::send_relayed_text()` mirrors
+  `send_text()`'s one-line wrapper over the shared `send_serialized_envelope()`
+  tail exactly — no changes to padding, the cascade AEAD, or the ratchet
+  itself. **Loop-prevention invariant, enforced at exactly one point, not
+  by the type system:** only a freshly-decrypted `Text` envelope is ever
+  eligible for relay (`run_reader_loop()`'s `MessageKind::Text` case calls
+  `relay_text_to_others()` when `relay_enabled_` is true); the
+  `RelayedText` case is always terminal/display-only and never calls
+  `relay_text_to_others()` again, even if the receiving peer also has
+  relay mode on — re-relaying an already-relayed message would both loop
+  and add no new attribution (the original sender is already carried in
+  the envelope).
+
+  `relay_text_to_others()` deliberately mirrors `send_text()`'s fan-out
+  loop (`session_mutex_` → `Session::ratchet_mutex_`, the only lock
+  nesting order that exists anywhere in this file) rather than reusing
+  `send_text()` itself, since it needs to skip the original sender's own
+  entry and must never throw on zero other recipients (completely normal
+  when only two people are in the room, and this fires from inside a
+  reader thread on receipt, not from a caller waiting on an exception).
+  It also reuses `send_text()`'s exact `catch (const
+  crypto::NoSendingChainYetError&)` handling: the host is the Double
+  Ratchet *responder* for every guest that dialed in, so it cannot relay
+  *to* a guest who hasn't sent it a first message yet, regardless of
+  relay mode — an entirely ordinary precondition, not a relay-specific
+  bug, silently skipped rather than surfaced (there's no caller here to
+  surface it to). Calling this from inside a peer's own reader thread is
+  safe: `run_reader_loop()` holds no lock at all while dispatching a
+  received envelope (it only takes `session_mutex_` transiently, earlier,
+  to snapshot the `Session*` past the blocking `receive()` call), so
+  `relay_text_to_others()` acquiring `session_mutex_` fresh introduces no
+  new lock-ordering surface — two guests messaging near-simultaneously
+  just serialize through `session_mutex_`, the same accepted
+  `N × kSendTimeoutMs` worst-case contention already documented for
+  `send_text()` below, not a deadlock.
+
+  **Explicitly out of scope for this pass:** relaying file transfers
+  (`FileMetadata`/`FileChunk`) — real added complexity (per-recipient
+  re-chunking and `transfer_id` bookkeeping) that wasn't asked for; a file
+  sent via `/sendfile` stays strictly 1:1 even with relay mode on.
+  Covered by `session_manager_test.cpp`'s new host/guest1/guest2 scenario
+  (a genuine star topology, unlike the alice/bob/carol block below which
+  is a full 3-way mesh and so can't exercise cross-guest bridging at all):
+  with relay off, a guest's message reaches the host but provably never
+  reaches the other guest (no `wait_until` grace period needed — with
+  relay off there's no code path that could ever deliver it, so an
+  immediate zero-count assertion is deterministic, not racy); with relay
+  on, it reaches the other guest correctly attributed to the original
+  sender, and the host's own inbox still sees it exactly once via the
+  ordinary direct path.
+
+  **Peer notice, so a *client* knows it's talking to a relay, not just a
+  person (implemented) — `MessageKind::RelayStatus`/`RelayStatusEnvelope`.**
+  Enabling relay changes the trust model for the messages a *guest* sends,
+  but until this, the guest had no way to find that out — the only
+  visible cue was on the host's own screen. `RelayStatusEnvelope{bool
+  enabled}` tells the receiving peer this sender's own current
+  `relay_enabled()` state; `run_reader_loop()`'s `RelayStatus` case turns
+  it into a `notify_status()` line ("peer ... has room relay ON —
+  anything you send here may be seen by everyone else connected to them,
+  not just this one peer" / "... turned room relay OFF — this is a
+  private 1:1 conversation again"), and the TUI colors the "ON" warning
+  the same way as the safety-number reminder (`App::push_status()`'s
+  existing substring-match idiom, extended to also match `"has room relay
+  ON"`) so it's not just another line to skim past.
+
+  **Two separate trigger points, because of the same Double Ratchet
+  responder-can't-send-first asymmetry `send_text()` already has to work
+  around.** There is no "on connect" hook a responder can proactively
+  push a message from — receiving the initiator's first message is
+  literally what establishes the responder's sending chain (see
+  `crypto::NoSendingChainYetError`'s existing writeup) — so "as soon as
+  you connect" isn't achievable for whichever side accepted the
+  connection; the earliest truly possible moment is used instead:
+  1. `run_reader_loop()` tracks a `bool told_relay_status` **local to that
+     one connection's own reader thread** (no synchronization needed — it
+     never leaves that thread), set the first time *any* envelope is
+     received from that peer, of any kind. At that exact point a sending
+     chain is guaranteed to already exist (immediately, for an initiator;
+     as a side effect of the receive itself, for a responder), so
+     `session->send_relay_status(true)` there cannot hit
+     `NoSendingChainYetError` — confirmed by letting it run inside the
+     same general `catch (const std::exception&)` as everything else in
+     that function, with no special-case handling needed. Only sends
+     anything if relay is actually on *at that moment*; the ordinary
+     non-relay case stays completely silent, unchanged from before this
+     existed.
+  2. `SessionManager::broadcast_relay_status()`, called from
+     `set_relay_enabled()` only when the value actually changed (an
+     `std::atomic::exchange()` compare, not called on every no-op
+     re-toggle), tells every *currently reachable* connected peer the new
+     value — covering a peer who already has an established sending
+     chain (i.e., has already spoken at least once) before relay gets
+     toggled, a case trigger 1 above can no longer catch since their
+     "first message" has already passed. Mirrors `relay_text_to_others()`'s
+     locking/error-handling exactly, just without the skip-the-sender
+     exclusion (this isn't relaying anyone else's message, it's
+     announcing this manager's own state) — `NoSendingChainYetError` here
+     just means that peer hasn't spoken yet at all, so trigger 1 will
+     inform them once they do.
+
+  These two triggers are complementary, not redundant: together they
+  cover every connection-timing case (already on when you connect, turned
+  on after you've already spoken, turned on before you've ever spoken)
+  with neither one needing to know anything about the other.
+  `session_manager_test.cpp`'s scenario (f) exercises all three cases
+  explicitly, using a new `StatusSink` test helper (captures plain
+  `set_status_callback()` strings, alongside the existing `MessageSink`)
+  — including a `guest3` that connects only *after* relay is already on,
+  specifically to exercise trigger 1 rather than trigger 2. **A real bug
+  was caught writing this test, worth its own callout since it's easy to
+  reintroduce**: `StatusSink guest1_status`/`guest2_status`/`guest3_status`
+  were originally declared *after* their corresponding `SessionManager`,
+  which AddressSanitizer caught as a heap-use-after-free — locals destruct
+  in reverse declaration order, so the Sink was being freed before its
+  SessionManager's destructor (which joins that manager's own reader
+  threads) had even run, and `run_reader_loop()`'s catch block
+  unconditionally calls `notify_status("disconnected from ...")` as
+  *every* reader thread exits, including during that exact teardown
+  window — landing a write in already-freed memory. `MessageSink` never
+  needed this care in this file only because no message happens to arrive
+  during teardown (`notify_message()` is never called from that
+  catch/teardown path, unlike `notify_status()`); the fix, and the rule
+  for any future Sink wired to `set_status_callback()`, is to declare the
+  Sink *before* the `SessionManager` whose callback will write into it, so
+  the SessionManager (and every thread it owns) is fully torn down first.
 
   Registry invariant: only a peer's *own* reader thread ever resets that
   peer's `SessionEntry::session` to empty. Every other path (a failed
@@ -1610,7 +1781,8 @@ Transport primitives, no knowledge of message plaintext or ratchet state.
 A working IRC-style terminal REPL: `/listen`, `/listen-local <port>`,
 `/connect <onion-address>`, `/connect-local <host> <port>`, `/who` (list
 connected peers), `/disconnect <peer|all>`, `/safetynumber <peer>`,
-`/help`, `/quit`, and plain text lines fanned out to every currently
+`/hostmode [on|off]` (toggle opt-in room relay — see `SessionManager`'s
+entry above), `/help`, `/quit`, and plain text lines fanned out to every currently
 connected peer (`<peer>` arguments are matched by a unique hex-prefix of a
 `peer_fingerprint()`). Thin by design — all state lives in
 `SessionManager`, so a future GUI frontend can link `rootless_core` and
@@ -1745,7 +1917,8 @@ nothing to lock.
 
 **Command surface**: identical vocabulary to the REPL (`/listen`,
 `/listen-local`, `/connect`, `/connect-local`, `/who`, `/disconnect`,
-`/safetynumber`, `/sendfile <path>`, `/help`, `/quit`, plain text),
+`/safetynumber`, `/sendfile <path>`, `/hostmode [on|off]`, `/help`,
+`/quit`, plain text),
 reimplemented fresh in `App::submit_line()` rather than shared with
 `main.cpp` — the REPL's dispatch is a small inline `if`/`else if` chain
 inside its own loop, not a reusable function, and refactoring a working,
@@ -1923,6 +2096,58 @@ same cap-and-discard discipline as e.g. `kMaxCachedSkippedKeys`), living
 only for the process's lifetime, same as the REPL's terminal scrollback
 today.
 
+**Real bug, now fixed — text selection/copy silently didn't work, and the
+chat log went blank instead of scrolling.** Both reported directly by a
+user, not caught by inspection.
+
+1. FTXUI's `ScreenInteractive` (= `App`, `component/app.hpp`) enables
+   xterm-style mouse-tracking escape sequences by default
+   (`track_mouse_ = true`), which grabs every click/drag for the app
+   itself — the terminal emulator then no longer treats them as ordinary
+   text selection, so click-drag (and its usual Ctrl/Cmd-C) copy of a
+   fingerprint, onion address, safety number, or contact card silently
+   stopped working the moment the TUI started. This is a real accessibility
+   regression, not a cosmetic one: this project's whole UX revolves around
+   long opaque strings the user is *expected* to select and paste
+   elsewhere (an onion address to share out-of-band, a `/mycard` contact
+   card, a safety number read to a friend) — a chat client where those
+   can't be copied is a genuine usability failure, independent of any
+   security angle. Nothing in this UI actually depends on mouse input —
+   menu/setup navigation already has full keyboard coverage (arrow keys,
+   Enter, 1/2/3/T shortcuts) — so `main.cpp` now calls
+   `screen.TrackMouse(false)` on both `ScreenInteractive` instances
+   (`identity_setup_screen`'s own loop and the main app loop), restoring
+   ordinary terminal-native text selection everywhere with no
+   functionality lost.
+2. `render_log_pane()`'s visible-window math (`app.cpp`) subtracted
+   `scroll_offset_` from `total` with no upper bound: once `scroll_offset_`
+   exceeded `total`, `end` (and therefore `begin`) clamped to 0 and the
+   line loop ran zero iterations — rendering a **completely blank pane**
+   instead of clamping to the oldest available window. A handful of
+   `PageUp` presses (5 lines each) past a modest-length log was enough to
+   hit this; from the user's side, the chat window appeared to simply stop
+   scrolling and go empty — indistinguishable from "not scrollable" at
+   all, and exactly what was reported. Fixed by a shared
+   `max_log_scroll_offset()` helper, used both to clamp `scroll_offset_`
+   itself in the `PageUp`/`PageDown` handler (so repeated `PageUp` can't
+   even reach the bad state) and defensively again inside
+   `render_log_pane()`. Also added a `-- scrolled up N lines --` indicator
+   line so a scrolled view is visibly distinguishable from the
+   pinned-to-latest view — the two look identical in shape otherwise,
+   which made the original bug easy to mistake for "nothing happened" even
+   before it went fully blank. That indicator needed its own fix to
+   actually render: whenever the log has more entries than fit on screen —
+   the exact condition under which scrolling ever matters — the pane is
+   already 100% filled with real log lines, so appending the indicator
+   line *after* them just ran past the pane's fixed height and got
+   silently clipped; the fix reserves one row up front (`content_rows =
+   visible - 1`) whenever the indicator will be shown, rather than adding
+   it on top of an already-full window. Verified over a real
+   pseudo-terminal: filling the log past the visible window, confirming
+   `PageUp` correctly clamps at the oldest entries (no blank pane) with
+   the indicator now genuinely visible, and `PageDown` returns cleanly to
+   the pinned-latest view.
+
 **Verified end-to-end**, not just built: real `rootless_tui` processes
 driven over actual pseudo-terminals, confirming — across both the direct
 command path and the main menu specifically — that the banner renders
@@ -1967,6 +2192,21 @@ byte-for-byte identical across a fresh `create` and a subsequent
 `/enablecontacts` (no arg) shows the consent warning without enabling
 anything, `/enablecontacts agree` enables it, `/addcontact` then
 `/contacts` round-trip correctly.
+
+**Opt-in room relay mode, verified live over real pseudo-terminals
+(3 separate `rootless_tui` processes: host + 2 guests, guests never
+connected to each other, over `/listen-local`/`/connect-local`)**, in
+addition to the deterministic `session_manager_test.cpp` coverage
+described above: `Host a room` → local automatically turns relay on
+(logged explicitly on the host's own screen); a message from guest A
+reaches guest B's screen correctly attributed to guest A's fingerprint,
+not the host's, confirming `RelayedTextEnvelope` attribution actually
+works end-to-end through real Double Ratchet sessions, not just the
+in-process test harness; running `/hostmode off` on the host, then
+having guest A speak again, confirmed the host still receives that
+message directly (its own pairwise session is unaffected) while guest B's
+screen receives nothing further — relay genuinely stops, it doesn't just
+stop logging.
 
 **The persistent *onion address* round-trip was also confirmed against
 real Tor at the REPL level, independent of the TUI test above**: two

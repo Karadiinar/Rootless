@@ -54,6 +54,7 @@ void print_help() {
                "  /mycard                    print your contact card (needs /listen first)\n"
                "  /addcontact <card> <nick>  save a friend's contact card under a local nickname\n"
                "  /contacts                  list saved contacts\n"
+               "  /hostmode [on|off]         toggle room relay (share messages between everyone connected to you)\n"
                "  /tor [status|start|fetch]  detect a running Tor, locate+launch one, or fetch Tor Project's\n"
                "                             official signed Tor if none is installed\n"
                "  /help                      show this message\n"
@@ -239,6 +240,8 @@ int main() {
                         setup.vault->save_onion_key(*manager.onion_private_key_blob());
                     }
                     print_line("* listening at " + onion + ".onion — share this with a peer");
+                    print_line("* tip: run /hostmode on if you want everyone who connects here to see each other's "
+                              "messages (group relay)");
                 } else if (command == "/listen-local") {
                     std::uint16_t port = 0;
                     iss >> port;
@@ -247,6 +250,25 @@ int main() {
                     } else {
                         manager.start_listening_locally(port);
                         print_line("* listening locally on 127.0.0.1:" + std::to_string(port));
+                        print_line("* tip: run /hostmode on if you want everyone who connects here to see each "
+                                  "other's messages (group relay)");
+                    }
+                } else if (command == "/hostmode") {
+                    std::string arg;
+                    iss >> arg;
+                    if (arg == "on") {
+                        manager.set_relay_enabled(true);
+                        print_line("* room relay is ON — everyone connected to you will see everyone else's "
+                                  "messages, attributed to who actually sent them. This peer now decrypts and "
+                                  "re-encrypts relayed messages between your other connections, like an IRC "
+                                  "operator would.");
+                    } else if (arg == "off") {
+                        manager.set_relay_enabled(false);
+                        print_line("* room relay is OFF — back to strictly private 1:1 sessions only.");
+                    } else {
+                        print_line(std::string("* room relay is currently ") +
+                                   (manager.relay_enabled() ? "ON" : "OFF") +
+                                   " — run /hostmode on or /hostmode off to change it.");
                     }
                 } else if (command == "/connect") {
                     std::string target;

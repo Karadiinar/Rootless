@@ -128,6 +128,13 @@ private:
     ftxui::Element render_banner() const;
     ftxui::Color tor_status_color() const;
 
+    // How far scroll_offset_ can go before the log pane's visible window
+    // would run past the oldest entry — shared by render_log_pane() (to
+    // clamp what it draws) and the PageUp/PageDown handler in
+    // build_chat_screen() (to clamp scroll_offset_ itself, not just its
+    // rendering). See render_log_pane()'s "Real bug, now fixed" comment.
+    int max_log_scroll_offset() const;
+
     // One build_*_screen() per Screen value, composed into a
     // ftxui::Container::Tab in component(). Each returns a fully-formed
     // Component (event handling + rendering) for that screen.
