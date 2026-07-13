@@ -113,7 +113,7 @@ jobs:
           which gpgv gpg || true
           gpgv --version || true
           gpg --version | head -3 || true
-          awk '/-----BEGIN PGP PUBLIC KEY BLOCK-----/,/-----END PGP PUBLIC KEY BLOCK-----/' src/net/tor_signing_keys.hpp > keys.asc
+          awk '/-----BEGIN PGP PUBLIC KEY BLOCK-----/,/-----END PGP PUBLIC KEY BLOCK-----/' src/net/tor_signing_keys.hpp | sed 's/.*R"PGPKEY(//' | tr -d '\r' > keys.asc
           gpg --dearmor < keys.asc > keyring.gpg
           ls -la keyring.gpg
           tmp=$(cygpath "$LOCALAPPDATA")/Temp
