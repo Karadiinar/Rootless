@@ -54,6 +54,25 @@ std::vector<std::string> well_known_paths() {
 }
 #endif
 
+#ifdef _WIN32
+// Paths handed to gpgv must use forward slashes: Git for Windows' MSYS
+// gpgv rejects a backslash --keyring path outright ("invalid key resource
+// URL ... keyblock resource '(null)': General error") when invoked
+// directly via CreateProcess — MSYS argv path conversion only happens for
+// an MSYS parent, and a native parent passes the raw string through.
+// Forward-slash Windows paths are accepted by gpgv and every Windows API
+// involved. Found via CI's first real-MSVC run: the same invocation
+// verified fine with POSIX-style paths and failed with backslash ones.
+std::string to_forward_slashes(std::string path) {
+    for (char& c : path) {
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+    return path;
+}
+#endif
+
 bool is_regular_executable_file(const std::string& path) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
@@ -199,8 +218,15 @@ GpgVerificationStatus verify_detached_signature(const std::string& gpgv_path, co
         return GpgVerificationStatus::IoError;
     }
 
+#ifdef _WIN32
+    std::optional<int> exit_code = run_and_wait(
+        gpgv_path,
+        {"--keyring", to_forward_slashes(keyring_path), to_forward_slashes(signature_path),
+         to_forward_slashes(file_path)});
+#else
     std::optional<int> exit_code =
         run_and_wait(gpgv_path, {"--keyring", keyring_path, signature_path, file_path});
+#endif
     if (!exit_code.has_value()) {
         return GpgVerificationStatus::IoError;
     }
