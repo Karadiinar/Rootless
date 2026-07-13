@@ -39,7 +39,20 @@ just a "planned"/"Future" concept vs. actually implemented.
   post-quantum handshake (X25519 + ML-KEM-1024) so recorded traffic can't be
   decrypted retroactively by a future quantum computer, and every message
   cascade-encrypted through two independently-keyed ciphers plus padded to a
-  fixed size bucket to blind traffic analysis. See `CLAUDE.md`.
+  single uniform size so a network observer can't tell message lengths apart —
+  or even distinguish a file transfer from chat by size. See `CLAUDE.md`.
+
+## Is it safe? What it does and doesn't protect
+
+Before trusting Rootless with anything sensitive, read
+[**`SECURITY.md`**](SECURITY.md) — a plain-language safety guide and threat
+model: what Rootless protects (no servers, hidden network identity,
+end-to-end + post-quantum encryption, RAM-only by default), what it
+deliberately does *not* (a compromised device, impersonation if you skip the
+safety-number check, traffic volume/timing, and more), and how to use it
+safely. **Rootless is beta and unaudited** — it raises the cost of mass
+surveillance; don't bet your physical safety on it against a targeted
+adversary.
 
 ## Prerequisites
 
